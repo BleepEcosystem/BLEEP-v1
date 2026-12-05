@@ -1,7 +1,7 @@
 use crate::block::{SPHINCS_PK_LEN, SPHINCS_SIG_LEN};
 use crate::transaction::{
-    compare_fee_priority, pending_admission_allowed, transaction_size, ZKTransaction,
-    MAX_POOL_BYTES, MIN_TRANSACTION_FEE,
+    compact_transaction_size, pending_admission_allowed, transaction_size, ZKTransaction,
+    MAX_POOL_BYTES, MAX_TRANSACTION_BYTES, MIN_TRANSACTION_FEE,
 };
 use bleep_state::state_manager::StateManager;
 use parking_lot::Mutex as StateMutex;
@@ -109,6 +109,20 @@ impl Mempool {
             return false;
         }
 
+        match compact_transaction_size(&transaction) {
+            Ok(size) if size <= MAX_TRANSACTION_BYTES => {}
+            Ok(size) => {
+                log::warn!(
+                    "Mempool rejected transaction: compact payload is {size} bytes, limit is {MAX_TRANSACTION_BYTES}"
+                );
+                return false;
+            }
+            Err(error) => {
+                log::error!("Mempool rejected transaction: {error}");
+                return false;
+            }
+        }
+
         let Some(sender_pk) = (self.sender_public_key)(&transaction.sender, &transaction.signature)
         else {
             log::error!(
@@ -173,35 +187,14 @@ impl Mempool {
         if transaction_bytes > MAX_POOL_BYTES {
             return false;
         }
-        let mut projected_count = transactions.len().saturating_add(1);
-        let mut projected_bytes = self
+        let projected_count = transactions.len().saturating_add(1);
+        let projected_bytes = self
             .pool_bytes
             .load(Ordering::Relaxed)
             .saturating_add(transaction_bytes);
-        let mut lowest_transactions: Vec<_> = transactions.iter().collect();
-        lowest_transactions.sort_by(|(_, left), (_, right)| compare_fee_priority(left, right));
-        let mut evicted_ids = Vec::new();
-        for (lowest_id, lowest) in lowest_transactions {
-            if projected_count <= self.max_entries && projected_bytes <= MAX_POOL_BYTES {
-                break;
-            }
-            if compare_fee_priority(&transaction, lowest) != std::cmp::Ordering::Greater {
-                return false;
-            }
-            evicted_ids.push(lowest_id.clone());
-            projected_count -= 1;
-            projected_bytes = projected_bytes.saturating_sub(transaction_size(lowest));
-        }
         if projected_count > self.max_entries || projected_bytes > MAX_POOL_BYTES {
+            log::warn!("Mempool rejected transaction: capacity limit reached");
             return false;
-        }
-        for lowest_id in evicted_ids {
-            let evicted = transactions
-                .remove(&lowest_id)
-                .expect("planned transaction eviction");
-            seen_transactions.remove(&evicted.get_hash());
-            self.pool_bytes
-                .fetch_sub(transaction_size(&evicted), Ordering::Relaxed);
         }
 
         self.pool_bytes
@@ -390,7 +383,7 @@ mod tests {
         assert!(mempool.add_transaction(second).await);
         let third = signed_transaction("recipient-c", 12, 0);
         fund(&mempool, &third);
-        let _ = mempool.add_transaction(third).await;
+        assert!(!mempool.add_transaction(third).await);
         assert_eq!(mempool.transactions.lock().await.len(), 2);
         assert_eq!(mempool.seen_transactions.lock().await.len(), 2);
     }

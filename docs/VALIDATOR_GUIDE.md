@@ -56,7 +56,7 @@ The restart path runs the preflight checks before starting the node.
 ./scripts/run-validator.sh status --name validator-1
 ```
 
-`doctor` checks the binary, both local ports, seed/RPC reachability, clock synchronization, and account balance when an address is configured. It stops with one concise sentence on failure.
+`doctor` checks the binary, both local ports, seed/RPC reachability, and account balance when an address is configured. The node itself checks Linux NTP synchronization and requires an offset of at most 500 ms before starting outside single-node development mode.
 
 `status` reports active/inactive state, current stake, peer count, and the latest chain height exposed by the node.
 

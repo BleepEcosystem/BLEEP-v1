@@ -10,24 +10,16 @@
 //! | `Mempool`         | Receives transactions from P2P gossip  | keyed HashMap |
 //! | `TransactionPool` | Feeds `BlockProducer::peek_for_block`  | FIFO VecDeque |
 //!
-//! The bridge periodically drains the Mempool (clearing seen tx_ids) and
-//! pushes new transactions into the pool, deduplicating by tx_id.
-//!
-//! ## Deduplication
-//! Uses a `HashSet<String>` of signature-derived transaction IDs.
-//! The set is bounded to `MAX_SEEN` entries and rotates on overflow.
+//! A staged transaction is removed only after the durable pool confirms it is
+//! present. Rejected transactions remain staged and are retried.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::mempool::Mempool;
 use crate::transaction_pool::TransactionPool;
 
-use tracing::{debug, info, warn};
-
-/// Maximum entries in the seen-tx deduplication set before it is pruned.
-const MAX_SEEN: usize = 100_000;
+use tracing::{debug, info};
 
 /// How often to drain the Mempool into the TransactionPool.
 const BRIDGE_INTERVAL_MS: u64 = 500; // 2× per second
@@ -36,7 +28,6 @@ const BRIDGE_INTERVAL_MS: u64 = 500; // 2× per second
 ///
 /// Call this inside `tokio::spawn`. It runs until the process exits.
 pub async fn run_mempool_bridge(mempool: Arc<Mempool>, tx_pool: Arc<TransactionPool>) {
-    let mut seen: HashSet<String> = HashSet::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(BRIDGE_INTERVAL_MS));
 
     info!(
@@ -47,7 +38,6 @@ pub async fn run_mempool_bridge(mempool: Arc<Mempool>, tx_pool: Arc<TransactionP
     loop {
         ticker.tick().await;
 
-        // Drain pending transactions from the Mempool
         let pending = mempool.get_pending_transactions().await;
         if pending.is_empty() {
             continue;
@@ -58,21 +48,20 @@ pub async fn run_mempool_bridge(mempool: Arc<Mempool>, tx_pool: Arc<TransactionP
         for tx in pending {
             let tx_id = tx.get_hash();
 
-            // Deduplication: skip if already seen
-            if seen.contains(&tx_id) {
+            if tx_pool.contains_transaction(&tx_id).await {
+                mempool.remove_transaction(&tx_id).await;
                 continue;
             }
 
-            // Forward into TransactionPool
             if tx_pool.add_transaction(tx.clone()).await {
-                seen.insert(tx_id.clone());
                 forwarded += 1;
+                mempool.remove_transaction(&tx_id).await;
             } else {
-                debug!("[MempoolBridge] tx_pool rejected {}", tx_id);
+                debug!(
+                    "[MempoolBridge] tx_pool rejected {}; retaining staged transaction for retry",
+                    tx_id
+                );
             }
-
-            // Remove from Mempool after forwarding
-            mempool.remove_transaction(&tx_id).await;
         }
 
         if forwarded > 0 {
@@ -80,14 +69,6 @@ pub async fn run_mempool_bridge(mempool: Arc<Mempool>, tx_pool: Arc<TransactionP
                 "[MempoolBridge] Forwarded {} txs to TransactionPool",
                 forwarded
             );
-        }
-
-        // Prune seen set on overflow to prevent unbounded growth
-        if seen.len() > MAX_SEEN {
-            let keep: HashSet<String> = seen.iter().take(MAX_SEEN / 2).cloned().collect();
-            let pruned = seen.len() - keep.len();
-            seen = keep;
-            warn!("[MempoolBridge] Pruned {} entries from seen-set", pruned);
         }
     }
 }

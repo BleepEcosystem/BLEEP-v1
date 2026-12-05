@@ -1,8 +1,8 @@
 //! # TransactionPool
 //!
 use crate::transaction::{
-    compare_fee_priority, pending_admission_allowed, transaction_size, ZKTransaction,
-    MAX_POOL_BYTES, MIN_TRANSACTION_FEE,
+    compact_transaction_size, compare_fee_priority, pending_admission_allowed, transaction_size,
+    ZKTransaction, MAX_POOL_BYTES, MAX_TRANSACTION_BYTES, MIN_TRANSACTION_FEE,
 };
 use bleep_state::state_manager::StateManager;
 use hex;
@@ -134,6 +134,20 @@ impl TransactionPool {
             return false;
         }
 
+        match compact_transaction_size(&transaction) {
+            Ok(size) if size <= MAX_TRANSACTION_BYTES => {}
+            Ok(size) => {
+                log::warn!(
+                    "[TxPool] Rejected transaction: compact payload is {size} bytes, limit is {MAX_TRANSACTION_BYTES}"
+                );
+                return false;
+            }
+            Err(error) => {
+                log::error!("[TxPool] Rejected transaction: {error}");
+                return false;
+            }
+        }
+
         // ── Step 3: Signature length check ────────────────────────────────────
         // Reject obviously truncated SPHINCS+ key/signature blobs before verification.
         if transaction.signature.len() != SPHINCS_PK_LEN + SPHINCS_SIG_LEN {
@@ -203,32 +217,16 @@ impl TransactionPool {
         if transaction_bytes > MAX_POOL_BYTES {
             return false;
         }
-        let mut projected_count = pool.len().saturating_add(1);
-        let mut projected_bytes = self
+        let projected_count = pool.len().saturating_add(1);
+        let projected_bytes = self
             .pool_bytes
             .load(Ordering::Relaxed)
             .saturating_add(transaction_bytes);
-        let mut evict_count = 0;
-        while projected_count > self.max_size || projected_bytes > MAX_POOL_BYTES {
-            let Some(lowest_index) = pool.len().checked_sub(evict_count + 1) else {
-                return false;
-            };
-            let Some(lowest) = pool.get(lowest_index) else {
-                return false;
-            };
-            if compare_fee_priority(&transaction, lowest) != std::cmp::Ordering::Greater {
-                return false;
-            }
-            evict_count += 1;
-            projected_count -= 1;
-            projected_bytes = projected_bytes.saturating_sub(transaction_size(lowest));
+        if projected_count > self.max_size || projected_bytes > MAX_POOL_BYTES {
+            log::warn!("[TxPool] Rejected transaction: capacity limit reached");
+            return false;
         }
-        let mut changes = pool
-            .iter()
-            .rev()
-            .take(evict_count)
-            .map(|evicted| (durable_transaction_key(&evicted.get_hash()), None))
-            .collect::<Vec<_>>();
+        let mut changes = Vec::with_capacity(1);
         let serialized = match serde_json::to_vec(&transaction) {
             Ok(serialized) => serialized,
             Err(error) => {
@@ -245,12 +243,6 @@ impl TransactionPool {
         if let Err(error) = state.update_application_data(&changes) {
             log::error!("[TxPool] Durable transaction admission failed: {error}");
             return false;
-        }
-        for _ in 0..evict_count {
-            let evicted = pool.pop().expect("planned transaction eviction");
-            self.pool_bytes
-                .fetch_sub(transaction_size(&evicted), Ordering::Relaxed);
-            seen.remove(&transaction_payload_hash(&evicted));
         }
         let insert_at = pool
             .binary_search_by(|existing| compare_fee_priority(existing, &transaction).reverse())
@@ -335,6 +327,12 @@ impl TransactionPool {
     pub async fn get_transactions(&self) -> Vec<ZKTransaction> {
         let pool = self.pool.lock().await;
         pool.iter().cloned().collect()
+    }
+
+    pub async fn contains_transaction(&self, tx_id: &str) -> bool {
+        let pool = self.pool.lock().await;
+        pool.iter()
+            .any(|transaction| transaction.get_hash() == tx_id)
     }
 
     /// Remove all pending transactions (called after a block is committed).
@@ -731,7 +729,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_nonce_gap_until_missing_transaction_arrives() {
+    async fn accepts_nonce_gap_and_waits_for_missing_transaction() {
         let (public_key, secret_key) = generate_tx_keypair();
         let sender = bleep_crypto::derive_account_address(&public_key);
         let nonce_zero = make_signed_tx_with_key(
@@ -761,10 +759,75 @@ mod tests {
             .expect("fund sender");
         let pool = TransactionPool::new_with_state(10, bleep_crypto::DEFAULT_CHAIN_ID, Some(state));
 
-        assert!(!pool.add_transaction(nonce_one.clone()).await);
+        assert!(pool.add_transaction(nonce_one.clone()).await);
         assert!(pool.add_transaction(nonce_zero).await);
-        assert!(pool.add_transaction(nonce_one).await);
+        assert!(!pool.add_transaction(nonce_one).await);
         assert_eq!(pool.pool_size().await, 2);
+        let ready = pool.peek_for_block(10).await;
+        assert_eq!(ready.len(), 2);
+        assert_eq!(ready[0].nonce, 0);
+        assert_eq!(ready[1].nonce, 1);
+    }
+
+    #[tokio::test]
+    async fn rejects_transaction_exceeding_compact_wire_limit() {
+        let pool = TransactionPool::new_with_state(
+            10,
+            bleep_crypto::DEFAULT_CHAIN_ID,
+            Some(Arc::new(StateMutex::new(test_state()))),
+        );
+        let oversized = ZKTransaction {
+            version: 2,
+            chain_id: bleep_crypto::DEFAULT_CHAIN_ID.to_string(),
+            sender: "sender".into(),
+            receiver: "r".repeat(crate::transaction::MAX_TRANSACTION_BYTES),
+            amount: 1,
+            fee: 1,
+            timestamp: 1,
+            nonce: 0,
+            signature: Vec::new(),
+        };
+
+        assert!(!pool.add_transaction(oversized).await);
+        assert_eq!(pool.pool_size().await, 0);
+    }
+
+    #[test]
+    fn missing_nonce_can_fill_the_sender_limit_after_a_full_gap() {
+        let mut state = test_state();
+        state
+            .set_balance("sender", 1_000)
+            .expect("fund test sender");
+        let pending = (1..=crate::transaction::MAX_PENDING_NONCE_GAP)
+            .map(|nonce| ZKTransaction {
+                version: 2,
+                chain_id: bleep_crypto::DEFAULT_CHAIN_ID.to_string(),
+                sender: "sender".into(),
+                receiver: format!("recipient-{nonce}"),
+                amount: 1,
+                fee: 1,
+                timestamp: 1,
+                nonce,
+                signature: Vec::new(),
+            })
+            .collect::<Vec<_>>();
+        let missing = ZKTransaction {
+            version: 2,
+            chain_id: bleep_crypto::DEFAULT_CHAIN_ID.to_string(),
+            sender: "sender".into(),
+            receiver: "recipient-zero".into(),
+            amount: 1,
+            fee: 1,
+            timestamp: 1,
+            nonce: 0,
+            signature: Vec::new(),
+        };
+
+        assert_eq!(
+            pending.len(),
+            crate::transaction::MAX_PENDING_PER_SENDER - 1
+        );
+        assert!(pending_admission_allowed(&state, &pending, &missing));
     }
 
     proptest! {
@@ -793,14 +856,14 @@ mod tests {
             let accepted_nonces: BTreeSet<_> = pending.iter().map(|tx| tx.nonce).collect();
             prop_assert_eq!(accepted_nonces.len(), pending.len());
             prop_assert!(pending.len() <= crate::transaction::MAX_PENDING_PER_SENDER);
-            for (expected, nonce) in accepted_nonces.iter().enumerate() {
-                prop_assert_eq!(*nonce, expected as u64);
+            for nonce in accepted_nonces {
+                prop_assert!(nonce <= crate::transaction::MAX_PENDING_NONCE_GAP);
             }
         }
     }
 
     #[tokio::test]
-    async fn evicts_lowest_fee_transaction_when_pool_is_full() {
+    async fn capacity_rejection_does_not_evict_an_accepted_transaction() {
         let (low_pk, low_sk) = generate_tx_keypair();
         let low_sender = bleep_crypto::derive_account_address(&low_pk);
         let low_fee = make_signed_tx_with_key(
@@ -836,15 +899,15 @@ mod tests {
             .expect("fund high-fee sender");
         let pool = TransactionPool::new_with_state(1, bleep_crypto::DEFAULT_CHAIN_ID, Some(state));
         assert!(pool.add_transaction(low_fee.clone()).await);
-        assert!(pool.add_transaction(high_fee.clone()).await);
+        assert!(!pool.add_transaction(high_fee.clone()).await);
         let retained = pool.get_transactions().await;
         assert_eq!(retained.len(), 1);
-        assert_eq!(retained[0].sender, high_fee.sender);
-        assert_ne!(retained[0].sender, low_fee.sender);
+        assert_eq!(retained[0].sender, low_fee.sender);
+        assert_ne!(retained[0].sender, high_fee.sender);
     }
 
     #[tokio::test]
-    async fn tenfold_capacity_load_retains_highest_fee_transactions() {
+    async fn capacity_load_rejects_new_transactions_without_dropping_accepted_ones() {
         let state = Arc::new(StateMutex::new(test_state()));
         let pool = TransactionPool::new_with_state(
             2,
@@ -864,6 +927,7 @@ mod tests {
         };
         assert!(!pool.add_transaction(free_transaction).await);
 
+        let mut accepted = Vec::new();
         for fee in 1..=20 {
             let (public_key, secret_key) = generate_tx_keypair();
             let sender = bleep_crypto::derive_account_address(&public_key);
@@ -881,15 +945,18 @@ mod tests {
                 1_700_000_040 + fee,
                 0,
             );
-            assert!(pool.add_transaction(transaction).await);
+            let admitted = pool.add_transaction(transaction.clone()).await;
+            if admitted {
+                accepted.push(transaction);
+            }
         }
 
         let retained = pool.get_transactions().await;
         assert_eq!(retained.len(), 2);
-        assert_eq!(
-            retained.iter().map(|tx| tx.fee).collect::<BTreeSet<_>>(),
-            [19, 20].into_iter().collect()
-        );
+        assert_eq!(accepted.len(), 2);
+        assert!(retained
+            .iter()
+            .all(|tx| accepted.iter().any(|a| a.get_hash() == tx.get_hash())));
         assert!(pool.pool_size().await <= 2);
     }
 

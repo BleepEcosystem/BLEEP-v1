@@ -120,8 +120,12 @@ fn legacy_transaction_version() -> u16 {
 }
 
 pub const MAX_PENDING_NONCE_GAP: u64 = 64;
-pub const MAX_PENDING_PER_SENDER: usize = 64;
-pub const MAX_POOL_BYTES: usize = 256 * 1024 * 1024;
+/// One extra slot lets the missing lowest nonce arrive after the full gap.
+pub const MAX_PENDING_PER_SENDER: usize = MAX_PENDING_NONCE_GAP as usize + 1;
+/// Accounted transaction bytes per pool; excludes container and allocator overhead.
+pub const MAX_POOL_BYTES: usize = 1024 * 1024 * 1024;
+/// Maximum compact transaction payload size for a single P2P frame.
+pub const MAX_TRANSACTION_BYTES: usize = 60 * 1024;
 pub const MIN_TRANSACTION_FEE: u64 = 1;
 
 pub fn pending_admission_allowed(
@@ -135,16 +139,9 @@ pub fn pending_admission_allowed(
         .filter(|tx| tx.sender == candidate.sender)
         .map(|tx| tx.nonce)
         .collect();
-    let mut next_nonce = committed_nonce;
-    while pending_nonces.contains(&next_nonce) {
-        let Some(next) = next_nonce.checked_add(1) else {
-            return false;
-        };
-        next_nonce = next;
-    }
-
     if candidate.nonce == u64::MAX
-        || candidate.nonce != next_nonce
+        || candidate.nonce < committed_nonce
+        || pending_nonces.contains(&candidate.nonce)
         || candidate.nonce > committed_nonce.saturating_add(MAX_PENDING_NONCE_GAP)
         || pending
             .iter()
@@ -180,6 +177,12 @@ pub fn transaction_size(transaction: &ZKTransaction) -> usize {
         .saturating_add(transaction.signature.len())
         .saturating_add(std::mem::size_of::<u16>())
         .saturating_add(4 * std::mem::size_of::<u64>())
+}
+
+pub fn compact_transaction_size(transaction: &ZKTransaction) -> Result<usize, String> {
+    bincode::serde::encode_to_vec(transaction, bincode::config::standard())
+        .map(|payload| payload.len())
+        .map_err(|error| format!("Failed to encode compact transaction: {error}"))
 }
 
 pub fn compare_fee_priority(left: &ZKTransaction, right: &ZKTransaction) -> std::cmp::Ordering {

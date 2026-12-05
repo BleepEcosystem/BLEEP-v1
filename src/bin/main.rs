@@ -718,7 +718,7 @@ mod pending_block_gossip_tests {
             version: 1,
             sender_id: NodeId::random(),
             message_type: MessageType::Block,
-            payload: serde_json::to_vec(&block).unwrap(),
+            payload: bincode::serde::encode_to_vec(&block, bincode::config::standard()).unwrap(),
             signature: Vec::new(),
             hop_count: 0,
             nonce: [0; 16],
@@ -843,6 +843,60 @@ const VALIDATOR_REGISTRY_HASH_ENV: &str = "BLEEP_VALIDATOR_REGISTRY_SHA256";
 const VALIDATOR_REGISTRY_SNAPSHOT_ENV: &str = "BLEEP_VALIDATOR_REGISTRY_SNAPSHOT";
 const VALIDATOR_REGISTRY_PIN_STATE_KEY: &str = "bleep:validators:genesis-sha256:v1";
 const SINGLE_NODE_DEV_MODE_ENV: &str = "BLEEP_SINGLE_NODE_DEV_MODE";
+const PRIVATE_LOOPBACK_CLOCK_OVERRIDE_ENV: &str = "BLEEP_PRIVATE_LOOPBACK_CLOCK_OVERRIDE";
+const MAX_NTP_OFFSET_NANOS: i128 = 500_000_000;
+
+fn clock_offset_is_acceptable(synchronized: bool, offset_nanos: i128) -> bool {
+    synchronized && offset_nanos.abs() <= MAX_NTP_OFFSET_NANOS
+}
+
+#[cfg(target_os = "linux")]
+fn ensure_node_clock_synchronized() -> Result<(), Box<dyn Error>> {
+    let mut time_state: libc::timex = unsafe { std::mem::zeroed() };
+    let status = unsafe { libc::adjtimex(&mut time_state) };
+    if status < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let synchronized = time_state.status & libc::STA_UNSYNC == 0;
+    let offset_nanos = if time_state.status & libc::STA_NANO != 0 {
+        i128::from(time_state.offset)
+    } else {
+        i128::from(time_state.offset).saturating_mul(1_000)
+    };
+    if !clock_offset_is_acceptable(synchronized, offset_nanos) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "system clock is unsynchronized or its NTP offset exceeds 500ms (offset={}ns)",
+                offset_nanos
+            ),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn spawn_node_clock_monitor() {
+    tokio::spawn(async {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(10));
+        loop {
+            interval.tick().await;
+            if let Err(error) = ensure_node_clock_synchronized() {
+                log::error!("Node clock guard failed; stopping node: {error}");
+                std::process::exit(1);
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ensure_node_clock_synchronized() -> Result<(), Box<dyn Error>> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "validator clock guard currently requires Linux adjtimex support",
+    )
+    .into())
+}
 
 fn decode_genesis_admin_pubkey(encoded: &str) -> Result<Vec<u8>, Box<dyn Error>> {
     let public_key = hex::decode(encoded.trim()).map_err(|error| {
@@ -1103,6 +1157,79 @@ fn single_node_dev_mode_enabled(
         .into());
     }
     Ok(enabled)
+}
+
+fn private_loopback_clock_override_enabled(
+    network_mode: Option<&str>,
+    enabled: Option<&str>,
+) -> Result<bool, Box<dyn Error>> {
+    let Some(enabled) = enabled else {
+        return Ok(false);
+    };
+    if !matches!(enabled.trim().to_ascii_lowercase().as_str(), "1" | "true") {
+        if matches!(enabled.trim().to_ascii_lowercase().as_str(), "0" | "false") {
+            return Ok(false);
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{PRIVATE_LOOPBACK_CLOCK_OVERRIDE_ENV} must be true or false"),
+        )
+        .into());
+    }
+    if !network_mode
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|mode| {
+            matches!(
+                mode.as_str(),
+                "dev" | "development" | "test" | "testnet" | "pretestnet"
+            )
+        })
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "{PRIVATE_LOOPBACK_CLOCK_OVERRIDE_ENV}=true requires a loopback dev/test network mode"
+            ),
+        )
+        .into());
+    }
+    let listen = std::env::var("BLEEP_P2P_LISTEN_ADDR").unwrap_or_default();
+    let listen_host = listen
+        .rsplit_once(':')
+        .map(|(host, _)| host.trim().trim_start_matches('[').trim_end_matches(']'))
+        .unwrap_or_default();
+    if !matches!(listen_host, "127.0.0.1" | "localhost" | "::1") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "{PRIVATE_LOOPBACK_CLOCK_OVERRIDE_ENV}=true requires a loopback BLEEP_P2P_LISTEN_ADDR"
+            ),
+        )
+        .into());
+    }
+    if let Ok(seeds) = std::env::var("BLEEP_P2P_SEEDS") {
+        for seed in seeds
+            .split(',')
+            .map(str::trim)
+            .filter(|seed| !seed.is_empty())
+        {
+            let host = seed
+                .rsplit_once(':')
+                .map(|(host, _)| host.trim().trim_start_matches('[').trim_end_matches(']'))
+                .unwrap_or_default();
+            if !matches!(host, "127.0.0.1" | "localhost" | "::1") {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!(
+                        "{PRIVATE_LOOPBACK_CLOCK_OVERRIDE_ENV}=true requires loopback BLEEP_P2P_SEEDS"
+                    ),
+                )
+                .into());
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn embedded_network_config(network_mode: Option<&str>) -> Result<&'static str, std::io::Error> {
@@ -1427,6 +1554,22 @@ mod epoch_config_tests {
         assert!(single_node_dev_mode_enabled(Some("mainnet"), Some("true")).is_err());
         assert!(single_node_dev_mode_enabled(Some("dev"), Some("yes")).is_err());
     }
+
+    #[test]
+    fn node_clock_guard_rejects_unsynchronized_or_excessively_skewed_clocks() {
+        assert!(clock_offset_is_acceptable(true, 0));
+        assert!(clock_offset_is_acceptable(true, MAX_NTP_OFFSET_NANOS));
+        assert!(!clock_offset_is_acceptable(false, 0));
+        assert!(!clock_offset_is_acceptable(true, MAX_NTP_OFFSET_NANOS + 1));
+        assert!(!clock_offset_is_acceptable(true, -MAX_NTP_OFFSET_NANOS - 1));
+    }
+
+    #[test]
+    fn private_loopback_clock_override_is_restricted_to_test_networks() {
+        assert!(private_loopback_clock_override_enabled(Some("mainnet"), Some("true"),).is_err());
+        assert!(private_loopback_clock_override_enabled(Some("test"), Some("yes"),).is_err());
+        assert!(!private_loopback_clock_override_enabled(Some("test"), Some("false"),).unwrap());
+    }
 }
 
 #[cfg(test)]
@@ -1749,6 +1892,16 @@ async fn run() -> Result<(), Box<dyn Error>> {
         network_mode.as_deref(),
         std::env::var(SINGLE_NODE_DEV_MODE_ENV).ok().as_deref(),
     )?;
+    let private_loopback_clock_override = private_loopback_clock_override_enabled(
+        network_mode.as_deref(),
+        std::env::var(PRIVATE_LOOPBACK_CLOCK_OVERRIDE_ENV)
+            .ok()
+            .as_deref(),
+    )?;
+    if !single_node_dev_mode && !private_loopback_clock_override {
+        ensure_node_clock_synchronized()?;
+        spawn_node_clock_monitor();
+    }
     let genesis_prefund_path = std::env::var(GENESIS_PREFUND_FILE_ENV).ok();
     let expected_registry_hash = std::env::var(VALIDATOR_REGISTRY_HASH_ENV)
         .ok()
@@ -2774,8 +2927,21 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     }
                     if msg.message_type == MessageType::Transaction {
                         let transaction: bleep_core::transaction::ZKTransaction =
-                            match serde_json::from_slice(&msg.payload) {
-                                Ok(transaction) => transaction,
+                            match bincode::serde::decode_from_slice::<
+                                bleep_core::transaction::ZKTransaction,
+                                _,
+                            >(
+                                &msg.payload, bincode::config::standard()
+                            ) {
+                                Ok((transaction, consumed)) if consumed == msg.payload.len() => {
+                                    transaction
+                                }
+                                Ok(_) => {
+                                    warn!(
+                                        "[InboundBlockHandler] Transaction gossip has trailing bytes"
+                                    );
+                                    continue;
+                                }
                                 Err(error) => {
                                     warn!(
                                         "[InboundBlockHandler] Bad transaction gossip payload: {}",
@@ -2859,11 +3025,14 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             }
                         };
                         let response = BlockSyncResponse { block, certificate };
-                        let payload = match serde_json::to_vec(&response) {
+                        let payload = match bincode::serde::encode_to_vec(
+                            &response,
+                            bincode::config::standard(),
+                        ) {
                             Ok(payload) => payload,
                             Err(error) => {
                                 warn!(
-                                    "[InboundBlockHandler] Block sync response serialization failed: {}",
+                                    "[InboundBlockHandler] Block sync response encoding failed: {}",
                                     error
                                 );
                                 continue;
@@ -2888,9 +3057,20 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         &msg.message_type,
                         MessageType::Custom(name) if name == BLOCK_SYNC_RESPONSE_TYPE
                     ) {
-                        let response: BlockSyncResponse = match serde_json::from_slice(&msg.payload)
-                        {
-                            Ok(response) => response,
+                        let response: BlockSyncResponse = match bincode::serde::decode_from_slice::<
+                            BlockSyncResponse,
+                            _,
+                        >(
+                            &msg.payload,
+                            bincode::config::standard(),
+                        ) {
+                            Ok((response, consumed)) if consumed == msg.payload.len() => response,
+                            Ok(_) => {
+                                warn!(
+                                    "[InboundBlockHandler] Block sync response has trailing bytes"
+                                );
+                                continue;
+                            }
                             Err(error) => {
                                 warn!(
                                     "[InboundBlockHandler] Invalid block sync response: {}",
@@ -2966,11 +3146,14 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             continue;
                         }
                         msg.message_type = MessageType::Block;
-                        msg.payload = match serde_json::to_vec(&response.block) {
+                        msg.payload = match bincode::serde::encode_to_vec(
+                            &response.block,
+                            bincode::config::standard(),
+                        ) {
                             Ok(payload) => payload,
                             Err(error) => {
                                 warn!(
-                                    "[InboundBlockHandler] Synced block serialization failed: {}",
+                                    "[InboundBlockHandler] Synced block encoding failed: {}",
                                     error
                                 );
                                 continue;
@@ -3017,7 +3200,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         }
 
                         let message: bleep_consensus::PbftMessage =
-                            match serde_json::from_slice(&msg.payload) {
+                            match bincode::serde::decode_from_slice::<
+                                bleep_consensus::PbftMessage,
+                                _,
+                            >(&msg.payload, bincode::config::standard())
+                            .map(|(message, _)| message)
+                            {
                                 Ok(message) => message,
                                 Err(e) => {
                                     warn!("[InboundBlockHandler] Bad PBFT payload: {}", e);
@@ -3224,11 +3412,14 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                 continue;
                             }
 
-                            let pending_payload = match serde_json::to_vec(block) {
+                            let pending_payload = match bincode::serde::encode_to_vec(
+                                block,
+                                bincode::config::standard(),
+                            ) {
                                 Ok(payload) => payload,
                                 Err(error) => {
                                     warn!(
-                                        "[InboundBlockHandler] PBFT proposal {} block serialization failed: {}",
+                                        "[InboundBlockHandler] PBFT proposal {} block encoding failed: {}",
                                         block.index, error
                                     );
                                     continue;
@@ -3276,14 +3467,21 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     }
 
                     // Deserialise
-                    let block: bleep_core::block::Block = match serde_json::from_slice(&msg.payload)
-                    {
-                        Ok(b) => b,
-                        Err(e) => {
-                            warn!("[InboundBlockHandler] Bad block payload: {}", e);
-                            continue;
-                        }
-                    };
+                    let block: bleep_core::block::Block =
+                        match bincode::serde::decode_from_slice::<bleep_core::block::Block, _>(
+                            &msg.payload,
+                            bincode::config::standard(),
+                        ) {
+                            Ok((block, consumed)) if consumed == msg.payload.len() => block,
+                            Ok(_) => {
+                                warn!("[InboundBlockHandler] Block gossip has trailing bytes");
+                                continue;
+                            }
+                            Err(e) => {
+                                warn!("[InboundBlockHandler] Bad block payload: {}", e);
+                                continue;
+                            }
+                        };
 
                     if block.chain_id != inbound_chain_id
                         || block

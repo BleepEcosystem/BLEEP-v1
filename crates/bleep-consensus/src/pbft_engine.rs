@@ -27,8 +27,9 @@ use tokio::sync::Notify;
 
 const PBFT_VOTE_DOMAIN: &[u8] = b"BLEEP:PBFT:VOTE:V1\0";
 const PBFT_COMMITTEE_DOMAIN: &[u8] = b"BLEEP:PBFT:COMMITTEE:V1\0";
-pub const PBFT_MESSAGE_TYPE: &str = "BLEEP_PBFT_V1";
+pub const PBFT_MESSAGE_TYPE: &str = "BLEEP_PBFT_V2";
 pub const PBFT_VIEW_TIMEOUT: Duration = Duration::from_secs(30);
+pub const MAX_PBFT_PROPOSAL_BYTES: usize = bleep_p2p::message_protocol::MAX_FRAME_BYTES - 64 * 1024;
 
 /// Encode the signed payload for one prepare or commit vote.
 pub fn pbft_vote_message(
@@ -754,9 +755,16 @@ impl LivePbftFinality {
     }
 
     fn broadcast(&self, message: &PbftMessage) -> Result<(), String> {
+        let payload = bincode::serde::encode_to_vec(message, bincode::config::standard())
+            .map_err(|e| format!("PBFT message serialization failed: {e}"))?;
+        if payload.len() > MAX_PBFT_PROPOSAL_BYTES {
+            return Err(format!(
+                "PBFT message is {} bytes; the safe frame budget is {} bytes",
+                payload.len(),
+                MAX_PBFT_PROPOSAL_BYTES
+            ));
+        }
         if let Some(p2p) = &self.p2p {
-            let payload = serde_json::to_vec(message)
-                .map_err(|e| format!("PBFT message serialization failed: {e}"))?;
             p2p.broadcast(MessageType::Custom(PBFT_MESSAGE_TYPE.to_string()), payload);
         }
         Ok(())
@@ -1433,6 +1441,33 @@ mod tests {
     }
 
     #[test]
+    fn compact_proposal_with_twelve_transactions_fits_safe_frame_budget() {
+        let (engine, secret_keys) = engine_with_keys(&["v1"]);
+        let mut block = signed_block(&engine, &secret_keys, 1, "genesis");
+        block.transactions = (0..12)
+            .map(|index| Transaction {
+                version: 2,
+                chain_id: "BLEEP-Test".into(),
+                sender: format!("sender-{index}"),
+                receiver: format!("receiver-{index}"),
+                amount: 1,
+                fee: 1,
+                timestamp: 1,
+                nonce: 0,
+                signature: vec![u8::MAX; SPHINCS_PK_LEN + SPHINCS_SIG_LEN],
+            })
+            .collect();
+        let proposal = PbftMessage::Proposal { block };
+        let encoded =
+            bincode::serde::encode_to_vec(&proposal, bincode::config::standard()).unwrap();
+        let legacy_json = serde_json::to_vec(&proposal).unwrap();
+
+        assert!(encoded.len() <= MAX_PBFT_PROPOSAL_BYTES);
+        assert!(encoded.len() < 12 * (SPHINCS_PK_LEN + SPHINCS_SIG_LEN) * 2);
+        assert!(legacy_json.len() > bleep_p2p::message_protocol::MAX_FRAME_BYTES);
+    }
+
+    #[test]
     fn committee_tracks_validator_set_changes() {
         let mut validator_keys = HashMap::new();
         let mut secret_keys = HashMap::new();
@@ -1706,6 +1741,14 @@ mod tests {
         tokio::time::sleep(PBFT_VIEW_TIMEOUT + Duration::from_millis(100)).await;
         assert!(finality.engine.lock().block_state(1).is_none());
         assert!(!finality.local_prepare_sent.lock().contains(&1));
+
+        let stalled_hash = stalled.compute_hash();
+        finality.propose(&stalled).unwrap();
+        assert_eq!(
+            finality.engine.lock().block_hashes.get(&1),
+            Some(&stalled_hash)
+        );
+        finality.abandon_proposal(1).unwrap();
 
         let mut replacement = signed_block(&engine, &secret_keys, 1, "genesis");
         replacement.timestamp = replacement.timestamp.saturating_add(1);

@@ -1,6 +1,6 @@
 # BLEEP Roadmap
 
-**Protocol Version 5 · Last updated: May 2026**
+**Protocol Version 5 · Last updated: December 2026**
 
 This document describes the development trajectory for the BLEEP Quantum Trust Network. Completed phases are marked with verified deliverables. Active and planned phases include concrete gates that must be passed before progression.
 
@@ -17,6 +17,7 @@ This document describes the development trajectory for the BLEEP Quantum Trust N
 | 🔲 | Planned — not yet started |
 | 🔵 | Governance-gated — requires on-chain vote to activate |
 | 🚩 | Mainnet gate — required before mainnet launch |
+| ⛔ | Blocked — a required release gate is unmet |
 
 ---
 
@@ -107,28 +108,48 @@ This document describes the development trajectory for the BLEEP Quantum Trust N
 
 ---
 
-## Phase 6 — External Audit & Public Testnet (Q2 2026) 🔄
+## Phase 6 — External Audit & Public Testnet ⛔
 
-**Goal:** Independent third-party security audit, public testnet deployment, and bug bounty launch.
+**Status:** BLEEP is not ready for a public testnet. Do not admit public
+validators or describe the network as production-ready until every gate below
+is independently verified.
 
-**Completion gates — all required before Phase 7:**
+**Required gates:**
 
-- 🔄 Engage independent security auditors for `bleep-crypto`, `bleep-consensus`, `bleep-state`, `bleep-interop`
-- 🚩 Publish third-party audit reports on GitHub
-- 🔲 Deploy `bleep-testnet-1` with public validator registration (target: ≥50 validators, ≥6 continents)
-- 🔲 Launch public bug bounty programme (100,000 BLEEP reward pool)
-- 🔲 30-day sustained testnet run — validate BFT safety bound, validator assignment, actual TPS
-- 🔲 Publish measured (not simulated) TPS, STARK proof timing, and finality latency results
+- 🚩 Fix and test oversized PBFT proposals; the wire encoding must remain below
+  the P2P frame budget under the supported block limit.
+- 🚩 Retry the identical block after PBFT proposal timeouts or implement and
+  test a complete view change.
+- 🚩 Make pending nonce gaps admissible; capacity pressure must reject new
+  transactions rather than silently evict previously accepted ones.
+- 🚩 Verify load-generator inclusion against the canonical transaction ID and
+  the explorer response schema.
+- 🚩 Document the per-pool 1 GiB accounted-byte limit and its interaction
+  with the transaction replay window.
+- 🚩 Enforce the NTP offset gate inside the node, not only in a launcher.
+- 🚩 Provide a public validator admission process or a documented,
+  rate-limited pre-registration process.
+- 🚩 Commission an independent audit of `bleep-crypto`, `bleep-consensus`,
+  `bleep-state`, and `bleep-interop`; publish the report and resolve Critical
+  and High findings.
+- 🚩 Establish and fund a public bug-bounty programme before inviting external
+  participants. No programme or reward pool is currently claimed as active.
+- 🔲 Complete a 30-day sustained multi-validator testnet run, publish
+  chain-derived inclusion/rejection/TPS/finality measurements, and exercise
+  restarts, partitions, clock skew, and load recovery.
 - 🔲 Developer documentation site (`docs.bleepecosystem.com`)
 - 🔲 Public block explorer — block, transaction, governance browsing
-- 🔲 Testnet BLEEP distributed to validators and early contributors
-- 🚩 NTP drift guard active (`SA-I2` — informational finding; mainnet gate)
+
+The public-testnet and mainnet gates remain blocked even after code fixes until
+the independent audit, bounty, sustained-run, and admission requirements are
+completed and evidenced.
 
 ---
 
-## Phase 7 — Mainnet Candidate (Q3–Q4 2026) 🔲
+## Phase 7 — Mainnet Candidate ⛔
 
-**Goal:** Mainnet genesis, economic activation, token generation event, and ecosystem tooling.
+**Status:** Blocked on every Phase 6 release gate. No mainnet launch date is
+set.
 
 **Completion gates — all required before mainnet launch:**
 
@@ -209,92 +230,4 @@ These are honest gaps documented for contributors and researchers. See [`WHITEPA
 
 *BLEEP · Quantum Trust Network · Protocol Version 5*
 *© 2026 Muhammad Attahir — Apache 2.0 Licence*
-*Website: [bleepecosystem.com](https://www.bleepecosystem.com) · GitHub: [BleepEcosystem/BLEEP-v1](https://github.com/BleepEcosystem/BLEEP-v1)*- ✅ `bleep-state` fuzz targets: `fuzz_merkle_insert`, `fuzz_state_apply_tx`
-- ✅ `bleep-crypto` fuzz targets: transaction signing, Merkle commitment
-- ✅ `bleep-state`: 40+ property-based tests (`proptest_sprint8.rs`)
-- ✅ `tests/sprint9_integration.rs`: end-to-end integration suite
-- ✅ `docs/THREAT_MODEL.md`
-- ✅ All `docs/specs/` and `docs/tutorials/` placeholders replaced with full content
-- ✅ `docs/glossary.md` populated
-- ✅ Per-crate `README.md` files for all 18 workspace crates
-- ✅ `CHANGELOG.md` published
-- ✅ `ROADMAP.md` published
-- ✅ `LICENSE_BSL.md` for `bleep-vm`
-
----
-
-## Phase 6 — External Audit & Testnet Beta (Q2 2026) 🔄
-
-**Goal:** Independent third-party security audit, bug bounty programme, and public testnet beta.
-
-- 🔄 Engage independent security auditors for `bleep-crypto`, `bleep-consensus`, `bleep-state`, `bleep-interop`
-- 🔲 Publish audit reports on GitHub
-- 🔲 Launch public bug bounty programme
-- 🔲 Deploy `bleep-testnet-1` with public validator registration
-- 🔲 Distribute testnet BLP to early contributors and validators
-- 🔲 Publish BLEEP Whitepaper v1.0
-- 🔲 Explorer UI for block, transaction, and governance browsing
-- 🔲 Developer documentation site (`docs.bleepecosystem.com`)
-
----
-
-## Phase 7 — Mainnet Candidate (Q3–Q4 2026) 🔲
-
-**Goal:** Mainnet readiness — economic activation, ecosystem tooling, and final governance ratification.
-
-- 🔲 Mainnet genesis ceremony (validator set selection via governance)
-- 🔲 BLP token generation event (TGE)
-- 🔲 Activate `bleep-economics` mainnet emission schedule
-- 🔲 Launch BLEEP Connect Layer 4 on mainnet (Ethereum bridge first)
-- 🔲 Rust SDK v1.0 release (`bleep-sdk`)
-- 🔲 TypeScript/JavaScript SDK release
-- 🔲 BLEEP Wallet mobile app (iOS + Android)
-- 🔲 `ink!` developer documentation and contract template library
-- 🔄 EVM contract compatibility layer (full Solidity developer documentation)
-
----
-
-## Phase 8 — Ecosystem Expansion (2027) 🔲
-
-**Goal:** Expand cross-chain integrations, Layer 3 STARK bridges, and developer ecosystem.
-
-- 🔲 BLEEP Connect Layer 3 (STARK proof relay): Ethereum, Polkadot, Cosmos
-- 🔲 BLEEP Connect Layer 2 (full-node verification): $100M+ transfer path
-- 🔲 BLEEP Connect Layer 1 (social governance): catastrophic failure recovery
-- 🔵 Governance vote: activate additional supported chains (BSC, Solana, Avalanche)
-- 🔲 `bleep-vm`: Move language engine (alongside EVM and WASM)
-- 🔲 `bleep-vm` BSL-1.1 → Apache-2.0 Change Date: **2028-07-13**
-- 🔲 Sub-second block times (target: 200ms) via optimised PBFT with pipelined signing
-- 🔲 zkEVM compatibility mode for Ethereum dApp portability
-- 🔲 AI model governance: community-submitted model proposals via APAIPs
-
----
-
-## Phase 9 — Quantum-Safe Mainnet (2028+) 🔲
-
-**Goal:** Full post-quantum security across all network paths, and BSL → Apache-2.0 conversion for `bleep-vm`.
-
-- 🔲 Mandatory Falcon signatures for all transaction types (Ed25519 sunset)
-- 🔲 SPHINCS+ state root signing enforced for all validators
-- 🔲 ML-KEM-1024 mandatory for all session key establishment
-- 🔲 `bleep-vm` licence converts from BSL-1.1 to Apache-2.0 (2028-07-13)
-- 🔵 Governance vote: post-quantum cryptography enforcement across BLEEP Connect bridges
-- 🔲 Quantum-safe ZK voting for all governance proposals
-- 🔲 Long-range quantum attack mitigation research publication
-
----
-
-## Community & Governance Contributions
-
-The BLEEP roadmap is not fixed. Any community member may propose changes to priorities, timelines, or scope via the governance system:
-
-```bash
-bleep-cli governance propose ./my_proposal.json
-```
-
-High-priority items identified by the community can be fast-tracked via the `ProtocolUpgrade` proposal type. See [CONTRIBUTING.md](./CONTRIBUTING.md) for how to get involved.
-
----
-
-*Last updated: April 2026 — BLEEP V1 / Sprint 9*
-*Website: [bleepecosystem.com](https://www.bleepecosystem.com) | GitHub: [BleepEcosystem/BLEEP-V1](https://github.com/BleepEcosystem/BLEEP-V1)*
+*Website: [bleepecosystem.com](https://www.bleepecosystem.com) · GitHub: [BleepEcosystem/BLEEP-v1](https://github.com/BleepEcosystem/BLEEP-v1)*
