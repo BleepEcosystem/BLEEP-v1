@@ -359,6 +359,29 @@ async fn health_height(client: &reqwest::Client, rpc: &str) -> Result<u64> {
         .context("RPC health response is missing numeric height")
 }
 
+fn canonical_rpc_tx_id(value: &Value) -> Option<&str> {
+    let tx_id = value["tx_id"].as_str()?;
+    (tx_id.len() == 64 && tx_id.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(tx_id)
+}
+
+fn explorer_block_tx_heights(block: &Value) -> Result<HashMap<&str, u64>> {
+    let transactions = block["transactions"]
+        .as_array()
+        .context("explorer block response is missing its transactions array")?;
+    transactions
+        .iter()
+        .map(|transaction| {
+            let hash = transaction["hash"]
+                .as_str()
+                .context("explorer transaction is missing its canonical hash")?;
+            let height = transaction["block_height"]
+                .as_u64()
+                .context("explorer transaction is missing its block_height")?;
+            Ok((hash, height))
+        })
+        .collect()
+}
+
 async fn run_load(
     client: &reqwest::Client,
     rpc: &str,
@@ -385,10 +408,14 @@ async fn run_load(
         .context("BLEEP_TPS_REPLAY_WINDOW_SECS must be a positive integer")?;
     let height_at_start = health_height(client, rpc).await?;
     let presign_duration = presign_started.elapsed();
-    if presign_duration + Duration::from_secs(duration_secs) + Duration::from_millis(100)
+    if presign_duration
+        + Duration::from_secs(duration_secs)
+        + Duration::from_secs(settle_timeout)
+        + Duration::from_millis(100)
         > Duration::from_secs(replay_window)
     {
-        let total_secs = presign_duration.as_secs_f64() + duration_secs as f64 + 0.1;
+        let total_secs =
+            presign_duration.as_secs_f64() + duration_secs as f64 + settle_timeout as f64 + 0.1;
         bail!(
             "pre-signing and load schedule take up to {total_secs:.1}s, exceeding the configured replay window of {replay_window}s; increase BLEEP_TX_REPLAY_WINDOW_SECS on every node and BLEEP_TPS_REPLAY_WINDOW_SECS here"
         );
@@ -446,13 +473,21 @@ async fn run_load(
                             match response.text().await {
                                 Ok(body) => {
                                     let parsed = serde_json::from_str::<Value>(&body).ok();
-                                    let accepted = status == 202
+                                    let accepted_status = status == 202
                                         && parsed.as_ref().and_then(|v| v["status"].as_str())
                                             == Some("accepted_durable");
                                     let response_id = parsed
                                         .as_ref()
-                                        .and_then(|v| v["tx_id"].as_str())
+                                        .and_then(canonical_rpc_tx_id)
                                         .map(str::to_owned);
+                                    let accepted = accepted_status && response_id.is_some();
+                                    let body = if accepted_status && !accepted {
+                                        format!(
+                                            "{body} [loadgen error: accepted response missing canonical 32-byte tx_id]"
+                                        )
+                                    } else {
+                                        body
+                                    };
                                     (Some(status), body, accepted, response_id)
                                 }
                                 Err(error) => (Some(status), error.to_string(), false, None),
@@ -464,8 +499,8 @@ async fn run_load(
                         offered_tps,
                         index,
                         sender,
-                        submission_id: response_id.or(Some(submission_id)),
-                        inclusion_hash,
+                        submission_id: response_id.clone().or(Some(submission_id)),
+                        inclusion_hash: response_id.unwrap_or(inclusion_hash),
                         send_time_unix_ms: sent_at,
                         scheduled_offset_ms,
                         send_offset_ms,
@@ -513,19 +548,14 @@ async fn run_load(
                 last_scanned_height -= 1;
                 break;
             };
-            let Some(txs) = block["transactions"].as_array() else {
-                last_scanned_height -= 1;
-                break;
+            let hashes = match explorer_block_tx_heights(&block) {
+                Ok(hashes) => hashes,
+                Err(error) => {
+                    let _ = stop_monitor.send(());
+                    let _ = monitor.await;
+                    return Err(error).context("invalid /rpc/explorer/block response");
+                }
             };
-            let hashes: HashMap<&str, u64> = txs
-                .iter()
-                .filter_map(|transaction| {
-                    Some((
-                        transaction["hash"].as_str()?,
-                        transaction["block_height"].as_u64()?,
-                    ))
-                })
-                .collect();
             let included_at = now_ms();
             for result in results
                 .iter_mut()
@@ -766,6 +796,32 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
     use bleep_crypto::tx_signer::generate_tx_keypair;
+
+    #[test]
+    fn explorer_inclusion_uses_canonical_hash_and_block_height_fields() {
+        let response = json!({
+            "block": { "height": 42 },
+            "transactions": [
+                { "hash": "canonical-tx-id", "block_height": 42 }
+            ]
+        });
+        let included = explorer_block_tx_heights(&response).expect("explorer schema");
+        assert_eq!(included.get("canonical-tx-id"), Some(&42));
+    }
+
+    #[test]
+    fn explorer_schema_mismatch_is_reported() {
+        let response = json!({ "block": { "transactions": [] } });
+        assert!(explorer_block_tx_heights(&response).is_err());
+    }
+
+    #[test]
+    fn canonical_rpc_transaction_id_requires_32_byte_hex() {
+        let expected = "ab".repeat(32);
+        let valid = json!({ "tx_id": expected.clone() });
+        assert_eq!(canonical_rpc_tx_id(&valid), Some(expected.as_str()));
+        assert!(canonical_rpc_tx_id(&json!({ "tx_id": "rejected" })).is_none());
+    }
 
     #[test]
     fn presigns_valid_transactions_across_distinct_senders() {

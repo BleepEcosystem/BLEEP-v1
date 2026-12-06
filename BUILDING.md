@@ -91,15 +91,16 @@ cargo fmt --all -- --check
 ### Single-node development mode
 
 ```bash
-cargo run --bin bleep --release
+BLEEP_NETWORK_MODE=dev \
+BLEEP_SINGLE_NODE_DEV_MODE=true \
+BLEEP_JWT_SECRET="$(openssl rand -base64 32)" \
+BLEEP_P2P_LISTEN_ADDR=127.0.0.1:7700 \
+BLEEP_RPC_LISTEN_ADDR=127.0.0.1:8545 \
+cargo run --release --bin bleep
 ```
 
-### Local devnet (4 validators, requires Docker)
-
-```bash
-cd devnet
-docker compose up -d
-```
+This is an isolated development node only. The repository does not currently
+provide a Docker Compose devnet or a public-testnet deployment bundle.
 
 ### Executor node (Tier 4 intent market maker)
 
@@ -113,12 +114,6 @@ cargo run --bin bleep-executor --release
 cargo run --bin bleep_admin -- --help
 ```
 
-### RPC server (standalone)
-
-```bash
-cargo run --bin bleep-rpc --release
-```
-
 ---
 
 ## Feature Flags
@@ -127,28 +122,27 @@ BLEEP uses Cargo feature flags to control build configuration.
 
 | Flag | Default | Description |
 |---|---|---|
-| `quantum` | ✅ enabled | SPHINCS+-SHAKE-256f-simple + ML-KEM-1024; implementation conformance is not claimed |
-| `mainnet` | ✅ enabled | Mainnet genesis parameters and constitutional constants |
-| `pretestnet` | disabled | Pre-testnet genesis parameters — reduced epoch length, test faucet active |
-| `ml` | disabled | Phase 4 AI inference via `DeterministicInferenceEngine` (requires trained ONNX models) |
+| `mainnet` | ✅ enabled | Selects mainnet as the default network mode when none is configured |
+| `pretestnet` | disabled | Declared build feature; network behavior is selected at runtime with `BLEEP_NETWORK_MODE` |
+| `quantum` | disabled | Enables optional `pqcrypto` and `pqcrypto-mlkem` dependencies |
 
 ### Common build configurations
 
 ```bash
-# Standard release build (quantum + mainnet)
-cargo build --workspace --release
+# Default release build
+cargo build --release --bin bleep
 
-# Pre-testnet build
-cargo build --workspace --no-default-features --features pretestnet,quantum
+# Build optional post-quantum KEM support
+cargo build --features quantum --bin bleep
 
-# Development build without PQ crypto (faster iteration — not for production)
-cargo build --workspace --no-default-features --features mainnet
-
-# Full build including Phase 4 AI inference
-cargo build --workspace --features ml
 ```
 
-> **Important:** The `quantum` flag controls whether SPHINCS+ and ML-KEM-1024 are active on cryptographic paths. Builds without `quantum` are for development speed only and must never be deployed to any network.
+`BLEEP_NETWORK_MODE=pretestnet` selects the pretestnet runtime configuration;
+starting a shared node still requires the registry, JWT, and Linux NTP
+configuration described in [`DEPLOYMENT.md`](docs/DEPLOYMENT.md).
+
+The `quantum` feature only enables optional dependencies; it is not a switch
+that disables the SPHINCS+ transaction and block-signature checks.
 
 ---
 
@@ -235,30 +229,4 @@ All PRs must pass CI before merge.
 ---
 
 *BLEEP · Quantum Trust Network · Protocol Version 5*
-*© 2026 Muhammad Attahir — Apache 2.0 Licence*cargo build --workspace --no-default-features --features mainnet
-```
-
----
-
-## Environment Setup for rocksdb
-
-If `cargo build` fails with `rocksdb` linker errors, try building it from source:
-
-```bash
-ROCKSDB_COMPILE=1 cargo build --workspace
-```
-
-This takes longer but avoids needing the system `librocksdb-dev`.
-
----
-
-## Common Build Errors
-
-| Error | Fix |
-|-------|-----|
-| `cannot find -lrocksdb` | `sudo apt install librocksdb-dev` or set `ROCKSDB_COMPILE=1` |
-| `libclang.so not found` | `sudo apt install libclang-dev` |
-| `cmake not found` | `sudo apt install cmake` |
-| `pkg-config not found` | `sudo apt install pkg-config` |
-| `openssl/ssl.h not found` | `sudo apt install libssl-dev` |
-| `nasm: command not found` | `sudo apt install nasm` |
+*© 2026 Muhammad Attahir — Apache 2.0 Licence*

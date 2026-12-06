@@ -3,9 +3,9 @@ use serde::Serialize;
 use std::error::Error;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::Path;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 
 const DEFAULT_BALANCE_MICRO: u128 = 1_000_000_000;
 
@@ -72,10 +72,16 @@ fn main() -> Result<(), Box<dyn Error>> {
     if senders_path == prefund_path || senders_path.exists() || prefund_path.exists() {
         return Err("output paths must be different and must not already exist".into());
     }
-    if let Some(parent) = senders_path.parent().filter(|path| !path.as_os_str().is_empty()) {
+    if let Some(parent) = senders_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+    {
         fs::create_dir_all(parent)?;
     }
-    if let Some(parent) = prefund_path.parent().filter(|path| !path.as_os_str().is_empty()) {
+    if let Some(parent) = prefund_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+    {
         fs::create_dir_all(parent)?;
     }
 

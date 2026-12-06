@@ -219,6 +219,20 @@ impl PoSConsensusEngine {
         Self::verify_block_vrf(parent, public_key)
     }
 
+    /// Derive proposer randomness from the exact parent hash carried in a block.
+    ///
+    /// This avoids choosing a proposer from a node's local chain tip. All nodes
+    /// can derive the same seed for a proposal by using the proposal's
+    /// `previous_hash`, regardless of whether they have committed every later
+    /// block locally.
+    pub fn randomness_from_parent_hash(parent_hash: &str) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(b"BLEEP_POS_PROPOSER_PARENT_HASH_V1");
+        h.update(parent_hash.as_bytes());
+        h.finalize().into()
+    }
+
     /// Derive a deterministic bootstrap seed from the fixed genesis block.
     pub fn compute_seed(height: u64, previous_randomness: &[u8; 32]) -> u64 {
         let mut hasher = Sha256::new();

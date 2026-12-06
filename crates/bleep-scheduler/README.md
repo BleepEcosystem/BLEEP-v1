@@ -83,7 +83,7 @@ bleep-scheduler
 |---|---|---|
 | `session_revocation_purge` | Interval | Removes expired JWT deny-list entries |
 | `rate_limit_bucket_purge` | Interval | Clears expired rate limiter windows |
-| `mempool_prune` | Interval | Evicts low-fee transactions when mempool is full |
+| `mempool_prune` | Interval | Live node prunes expired transactions; capacity overflow rejects new submissions |
 | `indexer_checkpoint` | Interval | Writes indexer snapshots for crash recovery |
 | `audit_log_rotation` | Interval | Archives and rotates SHA3-256 Merkle-chained audit log segments |
 

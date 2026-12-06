@@ -306,12 +306,7 @@ impl Blockchain {
         let confirmed_ids: Vec<String> = block
             .transactions
             .iter()
-            .map(|tx| {
-                format!(
-                    "{}:{}:{}:{}",
-                    tx.sender, tx.receiver, tx.amount, tx.timestamp
-                )
-            })
+            .map(|tx| hex::encode(tx.tx_hash()))
             .collect();
         tokio::spawn(async move {
             for id in confirmed_ids {

@@ -51,7 +51,7 @@ fn message_id(msg: &SecureMessage) -> [u8; 32] {
 // GOSSIP ENGINE
 // ─────────────────────────────────────────────────────────────────────────────
 
-type PendingMessage = (SecureMessage, Option<NodeId>);
+type PendingMessage = (SecureMessage, Option<NodeId>, Option<Vec<u8>>);
 
 pub struct GossipProtocol {
     peer_manager: Arc<PeerManager>,
@@ -89,7 +89,28 @@ impl GossipProtocol {
         seen.put(id, ());
         drop(seen);
 
-        self.pending.lock().push((msg, exclude));
+        self.pending.lock().push((msg, exclude, None));
+    }
+
+    /// Enqueue a decrypted plaintext message with canonical deduplication.
+    /// This prevents the same application payload encrypted once per peer from
+    /// creating multiple gossip IDs and being rebroadcast repeatedly.
+    pub fn enqueue_plaintext(&self, msg: SecureMessage, plaintext: &[u8], exclude: Option<NodeId>) {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(format!("{:?}", msg.message_type).as_bytes());
+        h.update(plaintext);
+        let id: [u8; 32] = h.finalize().into();
+        let mut seen = self.seen.lock();
+        if seen.contains(&id) {
+            debug!("GossipProtocol: dropping duplicate plaintext message");
+            return;
+        }
+        seen.put(id, ());
+        drop(seen);
+        self.pending
+            .lock()
+            .push((msg, exclude, Some(plaintext.to_vec())));
     }
 
     /// Propagate a message immediately (synchronous eager-push path).
@@ -98,14 +119,25 @@ impl GossipProtocol {
     /// established.  If a session is missing, the peer is skipped and a warning
     /// is logged.  Messages are **never** sent unencrypted.
     pub async fn spread(&self, msg: SecureMessage, exclude: Option<&NodeId>) {
-        self.spread_inner(msg, exclude, false).await;
+        self.spread_inner(msg, None, exclude, false).await;
     }
 
-    async fn spread_queued(&self, msg: SecureMessage, exclude: Option<&NodeId>) {
-        self.spread_inner(msg, exclude, true).await;
+    async fn spread_queued(
+        &self,
+        msg: SecureMessage,
+        plaintext: Option<Vec<u8>>,
+        exclude: Option<&NodeId>,
+    ) {
+        self.spread_inner(msg, plaintext, exclude, true).await;
     }
 
-    async fn spread_inner(&self, msg: SecureMessage, exclude: Option<&NodeId>, already_seen: bool) {
+    async fn spread_inner(
+        &self,
+        msg: SecureMessage,
+        plaintext: Option<Vec<u8>>,
+        exclude: Option<&NodeId>,
+        already_seen: bool,
+    ) {
         let id = message_id(&msg);
         if !already_seen {
             let mut seen = self.seen.lock();
@@ -158,17 +190,18 @@ impl GossipProtocol {
                 None => continue,
             };
             // Preserve the application message type so receivers can dispatch it.
-            let gossip_msg = match self.message_protocol.seal_message(
-                peer_id,
-                msg.message_type.clone(),
-                &msg.payload,
-            ) {
-                Ok(m) => m,
-                Err(e) => {
-                    warn!(peer = %peer_id, error = %e, "Gossip: seal failed, skipping");
-                    continue;
-                }
-            };
+            let payload = plaintext.as_deref().unwrap_or(&msg.payload);
+            let gossip_msg =
+                match self
+                    .message_protocol
+                    .seal_message(peer_id, msg.message_type.clone(), payload)
+                {
+                    Ok(m) => m,
+                    Err(e) => {
+                        warn!(peer = %peer_id, error = %e, "Gossip: seal failed, skipping");
+                        continue;
+                    }
+                };
             if let Err(e) = self.message_protocol.send_message(addr, &gossip_msg).await {
                 warn!(peer = %peer_id, error = %e, "Gossip: send failed");
                 self.peer_manager.record_failure(peer_id);
@@ -186,12 +219,12 @@ impl GossipProtocol {
         let mut ticker = interval(GOSSIP_TICK);
         loop {
             ticker.tick().await;
-            let batch: Vec<(SecureMessage, Option<NodeId>)> = {
+            let batch: Vec<PendingMessage> = {
                 let mut pending = self.pending.lock();
                 std::mem::take(&mut *pending)
             };
-            for (msg, exclude) in batch {
-                self.spread_queued(msg, exclude.as_ref()).await;
+            for (msg, exclude, plaintext) in batch {
+                self.spread_queued(msg, plaintext, exclude.as_ref()).await;
             }
         }
     }

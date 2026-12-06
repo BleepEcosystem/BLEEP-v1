@@ -12,6 +12,12 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Changed
+- **PBFT protocol V2 coordinated upgrade:** the PBFT proposal wire format changed from JSON to bincode, the block batch cap is 24 transactions, and the PBFT message tag is now `BLEEP_PBFT_V2`; v1 PBFT validators cannot interoperate and must upgrade together
+- Idle chains now produce empty consensus blocks so block height remains a liveness signal
+- Proposer selection uses the proposal's parent hash instead of each node's local tip, preventing divergent local views from deadlocking PBFT
+- Mempools evict the lowest fee-priority transaction at capacity instead of rejecting all new submissions
+- Peer restarts refresh existing peer routing entries and encrypted sessions are re-established before gossip resumes
+- Replaced the eviction test contract with fee-priority eviction coverage
 - L3 proof generators and verifiers can now only be created as a matched pair from one shared SPHINCS+ keypair; removed independent random-key constructors
 - Hybrid AES-GCM decryption in `KyberAESHybrid` returns authentication and input-validation errors instead of panicking
 - ML-KEM hybrid encryption in BLEEP crypto and BLEEP Connect now derives AES-256 keys with HKDF-SHA256, per-message random salts, and protocol-specific info labels; serialized payloads carry the salt

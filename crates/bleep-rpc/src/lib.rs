@@ -343,6 +343,16 @@ struct TxResp {
     status: &'static str,
 }
 
+#[derive(Serialize)]
+struct TxStatusResp {
+    tx_id: String,
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    block_height: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sender_action: Option<&'static str>,
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct MintReq {
     address: String,
@@ -717,19 +727,22 @@ pub fn rpc_routes_with_state(
                     }
                 }
 
-                let gossip_payload = match serde_json::to_vec(&tx) {
-                    Ok(payload) => payload,
-                    Err(error) => {
-                        log::error!("Failed to serialize accepted transaction for gossip: {error}");
-                        return Ok::<_, warp::Rejection>(warp::reply::with_status(
-                            warp::reply::json(&TxResp {
-                                tx_id: "error".to_string(),
-                                status: "serialization_failed",
-                            }),
-                            warp::http::StatusCode::INTERNAL_SERVER_ERROR,
-                        ));
-                    }
-                };
+                let gossip_payload =
+                    match bincode::serde::encode_to_vec(&tx, bincode::config::standard()) {
+                        Ok(payload) => payload,
+                        Err(error) => {
+                            log::error!(
+                                "Failed to encode accepted transaction for gossip: {error}"
+                            );
+                            return Ok::<_, warp::Rejection>(warp::reply::with_status(
+                                warp::reply::json(&TxResp {
+                                    tx_id: "error".to_string(),
+                                    status: "encoding_failed",
+                                }),
+                                warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+                            ));
+                        }
+                    };
                 let tx_id = tx.get_hash();
 
                 // Try to add transaction to pool
@@ -877,6 +890,93 @@ pub fn rpc_routes_with_state(
                 Ok::<_, warp::Rejection>(warp::reply::json(&Vec::<String>::new()))
             }
         });
+
+    // GET /rpc/tx/status/{id}
+    let tx_status = warp::path!("rpc" / "tx" / "status" / String)
+        .and(warp::get())
+        .and(with_rpc_state(rpc.clone()))
+        .and_then(|tx_id: String, st: RpcState| async move {
+            let response: Box<dyn warp::Reply + Send> = match hex::decode(&tx_id) {
+                Ok(bytes) if bytes.len() == 32 => {
+                    let tx_id = hex::encode(bytes);
+                    let confirmed_height = match st.blockchain.as_ref() {
+                        Some(blockchain) => match blockchain.read() {
+                            Ok(chain) => chain.chain.iter().rev().find_map(|block| {
+                                block
+                                    .transactions
+                                    .iter()
+                                    .any(|tx| hex::encode(tx.tx_hash()) == tx_id)
+                                    .then_some(block.index)
+                            }),
+                            Err(_) => {
+                                return Ok::<Box<dyn warp::Reply + Send>, warp::Rejection>(
+                                    Box::new(warp::reply::with_status(
+                                        warp::reply::json(&ErrResp {
+                                            error: "Blockchain state is temporarily unavailable."
+                                                .into(),
+                                        }),
+                                        warp::http::StatusCode::SERVICE_UNAVAILABLE,
+                                    )),
+                                );
+                            }
+                        },
+                        None => None,
+                    };
+                    if let Some(block_height) = confirmed_height {
+                        Box::new(warp::reply::json(&TxStatusResp {
+                            tx_id,
+                            status: "finalized",
+                            block_height: Some(block_height),
+                            sender_action: None,
+                        }))
+                    } else if let Some(pool) = st.transaction_pool.as_ref() {
+                        if pool.contains_transaction(&tx_id).await {
+                            Box::new(warp::reply::json(&TxStatusResp {
+                                tx_id,
+                                status: "pending",
+                                block_height: None,
+                                sender_action: None,
+                            }))
+                        } else if st.blockchain.is_some() {
+                            Box::new(warp::reply::json(&TxStatusResp {
+                                tx_id,
+                                status: "not_found",
+                                block_height: None,
+                                sender_action: Some(
+                                    "resubmit_with_current_timestamp_and_account_nonce",
+                                ),
+                            }))
+                        } else {
+                            Box::new(warp::reply::with_status(
+                                warp::reply::json(&ErrResp {
+                                    error:
+                                        "Blockchain unavailable; transaction status is incomplete."
+                                            .into(),
+                                }),
+                                warp::http::StatusCode::SERVICE_UNAVAILABLE,
+                            ))
+                        }
+                    } else {
+                        Box::new(warp::reply::with_status(
+                            warp::reply::json(&ErrResp {
+                                error:
+                                    "TransactionPool unavailable; transaction status is incomplete."
+                                        .into(),
+                            }),
+                            warp::http::StatusCode::SERVICE_UNAVAILABLE,
+                        ))
+                    }
+                }
+                _ => Box::new(warp::reply::with_status(
+                    warp::reply::json(&ErrResp {
+                        error: "Transaction ID must be exactly 32 bytes of hexadecimal.".into(),
+                    }),
+                    warp::http::StatusCode::BAD_REQUEST,
+                )),
+            };
+            Ok::<Box<dyn warp::Reply + Send>, warp::Rejection>(response)
+        })
+        .boxed();
 
     // GET /rpc/block/latest
     let block_latest = warp::path!("rpc" / "block" / "latest")
@@ -1125,13 +1225,16 @@ pub fn rpc_routes_with_state(
                         ));
                     }
                 };
-                let gossip_payload = match serde_json::to_vec(&transaction) {
+                let gossip_payload = match bincode::serde::encode_to_vec(
+                    &transaction,
+                    bincode::config::standard(),
+                ) {
                     Ok(payload) => payload,
                     Err(error) => {
-                        log::error!("Failed to serialize validator stake transaction: {error}");
+                        log::error!("Failed to encode validator stake transaction: {error}");
                         return Ok::<_, warp::Rejection>(warp::reply::with_status(
                             warp::reply::json(&ErrResp {
-                                error: "stake transaction serialization failed".into(),
+                                error: "stake transaction encoding failed".into(),
                             }),
                             warp::http::StatusCode::INTERNAL_SERVER_ERROR,
                         ));
@@ -1402,6 +1505,7 @@ pub fn rpc_routes_with_state(
         .or(tx_nonce)
         .or(mint)
         .or(tx_history)
+        .or(tx_status)
         .or(block_latest)
         .or(block_by_id)
         .or(state_query)
@@ -4976,18 +5080,26 @@ mod tests {
             bleep_crypto::DEFAULT_CHAIN_ID,
             Some(Arc::clone(&state_mgr)),
         );
+        let genesis = Block::new(0, vec![], "0".to_string());
+        let core_state = CoreBlockchainState::with_state_manager(Arc::clone(&state_mgr));
+        let blockchain = Arc::new(RwLock::new(Blockchain::new(
+            genesis,
+            core_state,
+            pool.clone(),
+        )));
         let routes = rpc_routes_with_state(
             RpcState::new()
                 .with_auth_service(auth)
                 .with_state_manager(state_mgr)
-                .with_transaction_pool(pool)
+                .with_transaction_pool(pool.clone())
+                .with_blockchain(blockchain)
                 .with_p2p_node(Arc::clone(&first_node)),
         );
         let chain_id = bleep_crypto::DEFAULT_CHAIN_ID;
         let receiver = "BLEEP1gossip-recipient";
         let amount = 5;
         let fee = bleep_core::transaction::MIN_TRANSACTION_FEE;
-        let timestamp = now_secs();
+        let timestamp = now_secs().saturating_sub(20);
         let nonce = 0;
         let payload = bleep_crypto::tx_signer::tx_payload_v2(
             chain_id, &sender, receiver, amount, fee, timestamp, nonce,
@@ -5019,6 +5131,16 @@ mod tests {
         assert_eq!(accepted["tx_id"], expected_tx_id);
         assert_eq!(accepted["status"], "accepted_durable");
 
+        let pending_status = request()
+            .method("GET")
+            .path(&format!("/rpc/tx/status/{expected_tx_id}"))
+            .reply(&routes)
+            .await;
+        assert_eq!(pending_status.status(), warp::http::StatusCode::OK);
+        let pending: serde_json::Value =
+            serde_json::from_slice(pending_status.body()).expect("valid pending status");
+        assert_eq!(pending["status"], "pending");
+
         let duplicate = request()
             .method("POST")
             .path("/rpc/tx")
@@ -5032,11 +5154,26 @@ mod tests {
                 "fee": fee,
                 "timestamp": timestamp,
                 "nonce": nonce,
-                "signature": signature,
+                "signature": signature.clone(),
             }))
             .reply(&routes)
             .await;
         assert_eq!(duplicate.status(), warp::http::StatusCode::BAD_REQUEST);
+
+        assert_eq!(pool.prune_expired(chrono::Duration::seconds(10)).await, 1);
+        let dropped_status = request()
+            .method("GET")
+            .path(&format!("/rpc/tx/status/{expected_tx_id}"))
+            .reply(&routes)
+            .await;
+        assert_eq!(dropped_status.status(), warp::http::StatusCode::OK);
+        let dropped: serde_json::Value =
+            serde_json::from_slice(dropped_status.body()).expect("valid dropped status");
+        assert_eq!(dropped["status"], "not_found");
+        assert_eq!(
+            dropped["sender_action"],
+            "resubmit_with_current_timestamp_and_account_nonce"
+        );
 
         let (_, message, payload) =
             timeout(Duration::from_secs(10), second_node.recv_with_payload())
@@ -5044,8 +5181,12 @@ mod tests {
                 .expect("receiving peer should get transaction gossip")
                 .expect("peer receive channel remains open");
         assert_eq!(message.message_type, MessageType::Transaction);
-        let received: ZKTransaction =
-            serde_json::from_slice(&payload).expect("gossiped transaction is valid JSON");
+        let (received, consumed): (ZKTransaction, usize) =
+            bincode::serde::decode_from_slice(&payload, bincode::config::standard())
+                .expect("gossiped transaction is valid compact data");
+        assert_eq!(consumed, payload.len());
+        assert!(payload.len() <= bleep_core::transaction::MAX_TRANSACTION_BYTES);
+        assert!(payload.len() < serde_json::to_vec(&received).unwrap().len());
         assert_eq!(received.sender, sender);
         assert_eq!(received.receiver, receiver);
         assert_eq!(received.amount, amount);

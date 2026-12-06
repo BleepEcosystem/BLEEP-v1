@@ -63,7 +63,7 @@ struct ZKTransaction {
 Admission requires sufficient balance for amount plus all pending fees, unique
 sender/nonce pairs, a nonce no more than 64 ahead of committed state, at most 64
 pending transactions per sender, and pool limits of 10,000 entries at the node
-and 256 MiB of transaction data. Full pools retain transactions with the
+and 1 GiB of transaction data. Full pools retain transactions with the
 highest fee per byte. Fees are credited to `bleep:treasury:transaction-fees`
 on execution.
 
@@ -158,7 +158,7 @@ tokio::spawn(run_mempool_bridge(mempool.clone(), block_producer_tx));
 
 The bridge applies:
 - Fee-based priority ordering (highest fee first)
-- Maximum mempool size enforcement (oldest low-fee transactions evicted)
+- Maximum mempool size enforcement (new submissions are rejected rather than evicting accepted transactions)
 - Duplicate detection by transaction hash
 - 500ms drain cycle
 

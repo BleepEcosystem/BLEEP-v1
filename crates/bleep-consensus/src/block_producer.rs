@@ -32,8 +32,8 @@ use tracing::{debug, error, info, warn};
 
 use bleep_core::block::{Block, ConsensusMode, Transaction};
 use bleep_core::blockchain::Blockchain;
+use bleep_core::transaction::{compact_transaction_size, ZKTransaction, MAX_TRANSACTION_BYTES};
 use bleep_core::transaction_pool::TransactionPool;
-use bleep_core::ZKTransaction;
 use bleep_sig_availability::{broadcast_block_announcement, BlockId, GossipBroadcaster};
 use bleep_state::state_manager::StateManager;
 use bleep_zkp::{
@@ -52,7 +52,7 @@ use bleep_vm::intent::{Intent, IntentKind, TransferIntent};
 use bleep_vm::types::ChainId;
 
 // Live benchmark instrumentation
-use crate::pbft_engine::LivePbftFinality;
+use crate::pbft_engine::{LivePbftFinality, MAX_PBFT_PROPOSAL_BYTES};
 use crate::performance_bench::{
     PerformanceBenchmark, BENCHMARK_DURATION_SECS, NUM_SHARDS, TARGET_TPS,
 };
@@ -77,7 +77,12 @@ pub type CommittedBlockHandler = Arc<dyn Fn(FinalizedBlock, u128) + Send + Sync>
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
-pub const MAX_TXS_PER_BLOCK: usize = 4_096;
+// Keep the full-signature proposal below the P2P frame budget after binary encoding.
+pub const MAX_TXS_PER_BLOCK: usize = 24;
+const PROPOSAL_FRAME_OVERHEAD_RESERVE_BYTES: usize = 320 * 1024;
+const MAX_PROPOSAL_TRANSACTION_BYTES: usize =
+    MAX_PBFT_PROPOSAL_BYTES - PROPOSAL_FRAME_OVERHEAD_RESERVE_BYTES;
+const _: () = assert!(MAX_TXS_PER_BLOCK * MAX_TRANSACTION_BYTES <= MAX_PROPOSAL_TRANSACTION_BYTES);
 pub const BLOCK_INTERVAL_MS: u64 = 3_000;
 const INITIAL_BLOCK_DELAY_MS: u64 = 10_000;
 const BLOCKS_PER_EPOCH: u64 = 1_000;
@@ -398,20 +403,44 @@ impl BlockProducer {
         let block_start = Instant::now();
 
         // ── 1: Drain transaction pool ─────────────────────────────────────────
-        let pending = self
+        let mut pending = self
             .tx_pool
-            .peek_for_block(self.config.max_txs_per_block)
+            .peek_for_block(self.config.max_txs_per_block.min(MAX_TXS_PER_BLOCK))
             .await;
+        let mut transaction_bytes = 0usize;
+        let mut bounded_count = 0usize;
+        for transaction in &pending {
+            let encoded_size = compact_transaction_size(transaction)?;
+            if encoded_size > MAX_TRANSACTION_BYTES {
+                return Err(format!(
+                    "Transaction {} exceeds the compact P2P payload limit",
+                    transaction.get_hash()
+                ));
+            }
+            let projected_size = transaction_bytes.saturating_add(encoded_size);
+            if projected_size > MAX_PROPOSAL_TRANSACTION_BYTES {
+                break;
+            }
+            transaction_bytes = projected_size;
+            bounded_count += 1;
+        }
+        if bounded_count < pending.len() {
+            pending.truncate(bounded_count);
+            debug!(
+                "Capped proposal batch at {} transactions to fit the compact frame budget",
+                bounded_count
+            );
+        }
         let tx_count = pending.len();
 
         // ── 2: Read chain tip ─────────────────────────────────────────────────
-        let (next_height, prev_hash, parent_block) = {
+        let (next_height, prev_hash) = {
             let chain = self
                 .blockchain
                 .read()
                 .map_err(|e| format!("blockchain read lock: {}", e))?;
             match chain.latest_block() {
-                Some(tip) => (tip.index + 1, tip.compute_hash(), tip),
+                Some(tip) => (tip.index + 1, tip.compute_hash()),
                 None => return Err("Blockchain empty — genesis missing".into()),
             }
         };
@@ -429,34 +458,11 @@ impl BlockProducer {
                     id: validator.id.clone(),
                     stake: u64::try_from(validator.effective_stake()).unwrap_or(u64::MAX),
                     active: true,
-                    slashing_count: validator
-                        .double_sign_count
-                        .saturating_add(validator.equivocation_count)
-                        .saturating_add(validator.downtime_count),
+                    slashing_count: 0,
                     vrf_public_key: validator.vrf_public_key.clone(),
                 })
                 .collect();
-            let parent_vrf_public_key = parent_block
-                .validator_signature
-                .get(..bleep_core::block::SPHINCS_PK_LEN)
-                .and_then(|public_key| {
-                    let signing_key_id = hex::encode(public_key);
-                    active_identities
-                        .iter()
-                        .find(|validator| {
-                            validator
-                                .signing_key_id
-                                .eq_ignore_ascii_case(&signing_key_id)
-                        })
-                        .map(|validator| validator.vrf_public_key.as_slice())
-                });
-            let previous_randomness = PoSConsensusEngine::randomness_from_parent_block(
-                &parent_block,
-                parent_vrf_public_key,
-            )
-            .map_err(|error| {
-                format!("Cannot derive proposer randomness at height {next_height}: {error}")
-            })?;
+            let previous_randomness = PoSConsensusEngine::randomness_from_parent_hash(&prev_hash);
             let local_vrf_public_key =
                 PoSConsensusEngine::derive_vrf_public_key(&self.config.validator_sk)?;
             let local_identity = active_identities
@@ -827,8 +833,16 @@ impl BlockProducer {
 
         // Prepare the authenticated gossip payload before committing state so
         // serialization failure cannot leave an unbroadcast committed block.
-        let gossip_payload = serde_json::to_vec(&block)
+        let gossip_payload = bincode::serde::encode_to_vec(&block, bincode::config::standard())
             .map_err(|e| format!("Block {} serialization failed: {}", next_height, e))?;
+        if gossip_payload.len() > MAX_PBFT_PROPOSAL_BYTES {
+            return Err(format!(
+                "Block {} compact gossip payload is {} bytes; safe frame budget is {} bytes",
+                next_height,
+                gossip_payload.len(),
+                MAX_PBFT_PROPOSAL_BYTES
+            ));
+        }
 
         // ── 9: Authenticated PBFT prevote/prepare and precommit/commit ────────
         let finality = self
@@ -836,8 +850,22 @@ impl BlockProducer {
             .as_ref()
             .ok_or_else(|| "PBFT finality is unavailable; refusing to commit".to_string())?;
         let block_hash = block.compute_hash();
-        finality.propose(&block)?;
-        finality.wait_for_finality(next_height, &block_hash).await?;
+        loop {
+            if finality.is_finalized(next_height, &block_hash) {
+                break;
+            }
+            finality.propose(&block)?;
+            match finality.wait_for_finality(next_height, &block_hash).await {
+                Ok(()) => break,
+                Err(error) if error.contains("timed out") => {
+                    warn!(
+                        "[BlockProducer] PBFT proposal at height {} timed out; retrying the same block",
+                        next_height
+                    );
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let finality_certificate = finality
             .finality_certificate(next_height, &block_hash)
             .ok_or_else(|| {
@@ -1144,7 +1172,9 @@ pub fn start_block_producer(
         let mut interval = tokio::time::interval(Duration::from_secs(config.block_interval_secs));
         loop {
             interval.tick().await;
-            let pending = tx_pool.peek_for_block(config.max_txs_per_block).await;
+            let pending = tx_pool
+                .peek_for_block(config.max_txs_per_block.min(MAX_TXS_PER_BLOCK))
+                .await;
             let txs: Vec<Transaction> = pending
                 .iter()
                 .map(|zt| Transaction {

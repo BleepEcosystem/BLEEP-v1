@@ -53,9 +53,8 @@ doctor() {
   load_config; [[ -x "$NODE_BIN" ]] || fail "binary is not built: $NODE_BIN"
   port_free "$P2P_PORT" || fail "P2P port $P2P_PORT is already in use"; port_free "$RPC_PORT" || fail "RPC port $RPC_PORT is already in use"
   [[ -n "$SEED" ]] || fail "seed peer is not configured"; curl -fsS --connect-timeout 3 "$RPC_URL/rpc/health" >/dev/null || fail "seed/RPC endpoint is unreachable: $RPC_URL"
-  if command -v timedatectl >/dev/null && ! timedatectl show -p NTPSynchronized --value 2>/dev/null | grep -qx yes; then fail "system clock is not synchronized"; fi
   if [[ -n "$ADDRESS" ]]; then balance=$(curl -fsS "$RPC_URL/rpc/state/$ADDRESS" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("balance", "0"))') || fail "account balance could not be checked"; (( balance >= STAKE )) || fail "account balance $balance is below requested stake $STAKE"; fi
-  echo "validator doctor: ready"
+  echo "validator doctor: preflight passed; node startup will enforce NTP offset"
 }
 install_service() {
   command -v systemctl >/dev/null || fail "systemd is unavailable"; [[ -n "${BLEEP_JWT_SECRET:-}" ]] || fail "BLEEP_JWT_SECRET must be set before installing the service"
