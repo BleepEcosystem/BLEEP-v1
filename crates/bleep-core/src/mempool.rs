@@ -1,7 +1,7 @@
 use crate::block::{SPHINCS_PK_LEN, SPHINCS_SIG_LEN};
 use crate::transaction::{
-    compact_transaction_size, pending_admission_allowed, transaction_size, ZKTransaction,
-    MAX_POOL_BYTES, MAX_TRANSACTION_BYTES, MIN_TRANSACTION_FEE,
+    compact_transaction_size, compare_fee_priority, pending_admission_allowed, transaction_size,
+    ZKTransaction, MAX_POOL_BYTES, MAX_TRANSACTION_BYTES, MIN_TRANSACTION_FEE,
 };
 use bleep_state::state_manager::StateManager;
 use parking_lot::Mutex as StateMutex;
@@ -193,8 +193,40 @@ impl Mempool {
             .load(Ordering::Relaxed)
             .saturating_add(transaction_bytes);
         if projected_count > self.max_entries || projected_bytes > MAX_POOL_BYTES {
-            log::warn!("Mempool rejected transaction: capacity limit reached");
-            return false;
+            let required_bytes = projected_bytes.saturating_sub(MAX_POOL_BYTES);
+            let mut evicted_bytes = 0usize;
+            let mut evicted_ids = Vec::new();
+            let mut candidates: Vec<(String, ZKTransaction)> = transactions
+                .iter()
+                .map(|(id, tx)| (id.clone(), tx.clone()))
+                .collect();
+            candidates.sort_by(|(_, left), (_, right)| compare_fee_priority(left, right));
+
+            for (id, tx) in candidates {
+                if evicted_ids.len() >= 1
+                    && projected_count.saturating_sub(evicted_ids.len()) <= self.max_entries
+                    && evicted_bytes >= required_bytes
+                {
+                    break;
+                }
+                evicted_ids.push(id);
+                evicted_bytes = evicted_bytes.saturating_add(transaction_size(&tx));
+            }
+            if evicted_ids.is_empty()
+                || projected_count.saturating_sub(evicted_ids.len()) > self.max_entries
+                || evicted_bytes < required_bytes
+            {
+                log::warn!("Mempool rejected transaction: capacity limit reached");
+                return false;
+            }
+            for id in evicted_ids {
+                if let Some(evicted) = transactions.remove(&id) {
+                    seen_transactions.remove(&id);
+                    self.pool_bytes
+                        .fetch_sub(transaction_size(&evicted), Ordering::Relaxed);
+                }
+            }
+            log::info!("Mempool evicted lower-priority transaction(s) for capacity");
         }
 
         self.pool_bytes
@@ -373,7 +405,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mempool_seen_set_is_bounded() {
+    async fn mempool_capacity_evicts_before_rejecting() {
         let mempool = mempool_with_capacity(2);
         let first = signed_transaction("recipient-a", 10, 0);
         fund(&mempool, &first);
@@ -383,7 +415,7 @@ mod tests {
         assert!(mempool.add_transaction(second).await);
         let third = signed_transaction("recipient-c", 12, 0);
         fund(&mempool, &third);
-        assert!(!mempool.add_transaction(third).await);
+        assert!(mempool.add_transaction(third).await);
         assert_eq!(mempool.transactions.lock().await.len(), 2);
         assert_eq!(mempool.seen_transactions.lock().await.len(), 2);
     }

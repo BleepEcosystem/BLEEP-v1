@@ -223,8 +223,33 @@ impl TransactionPool {
             .load(Ordering::Relaxed)
             .saturating_add(transaction_bytes);
         if projected_count > self.max_size || projected_bytes > MAX_POOL_BYTES {
-            log::warn!("[TxPool] Rejected transaction: capacity limit reached");
-            return false;
+            let required_bytes = projected_bytes.saturating_sub(MAX_POOL_BYTES);
+            let mut evicted_bytes = 0usize;
+            let mut evicted_count = 0usize;
+            let eviction_index = 0usize;
+            while eviction_index < pool.len()
+                && (pool.len().saturating_sub(evicted_count) >= self.max_size
+                    || evicted_bytes < required_bytes)
+            {
+                let tx = pool.pop().expect("eviction candidate exists");
+                evicted_count += 1;
+                evicted_bytes = evicted_bytes.saturating_add(transaction_size(&tx));
+                let tx_hash = transaction_payload_hash(&tx);
+                seen.remove(&tx_hash);
+                let serialized_key = durable_transaction_key(&tx.get_hash());
+                if let Err(error) = state.update_application_data(&[(serialized_key, None)]) {
+                    log::warn!("[TxPool] Could not remove evicted transaction durably: {error}");
+                }
+            }
+            if pool.len() >= self.max_size || evicted_bytes < required_bytes {
+                log::warn!("[TxPool] Rejected transaction: no safe eviction candidate");
+                return false;
+            }
+            log::info!(
+                "[TxPool] Evicted {evicted_count} lower-priority transaction(s) for capacity"
+            );
+            self.pool_bytes
+                .store(pool_size_bytes(&pool), Ordering::Relaxed);
         }
         let mut changes = Vec::with_capacity(1);
         let serialized = match serde_json::to_vec(&transaction) {
@@ -863,7 +888,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capacity_rejection_does_not_evict_an_accepted_transaction() {
+    async fn capacity_eviction_replaces_lower_fee_transaction() {
         let (low_pk, low_sk) = generate_tx_keypair();
         let low_sender = bleep_crypto::derive_account_address(&low_pk);
         let low_fee = make_signed_tx_with_key(
@@ -899,11 +924,11 @@ mod tests {
             .expect("fund high-fee sender");
         let pool = TransactionPool::new_with_state(1, bleep_crypto::DEFAULT_CHAIN_ID, Some(state));
         assert!(pool.add_transaction(low_fee.clone()).await);
-        assert!(!pool.add_transaction(high_fee.clone()).await);
+        assert!(pool.add_transaction(high_fee.clone()).await);
         let retained = pool.get_transactions().await;
         assert_eq!(retained.len(), 1);
-        assert_eq!(retained[0].sender, low_fee.sender);
-        assert_ne!(retained[0].sender, high_fee.sender);
+        assert_eq!(retained[0].sender, high_fee.sender);
+        assert_ne!(retained[0].sender, low_fee.sender);
     }
 
     #[tokio::test]

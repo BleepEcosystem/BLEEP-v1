@@ -547,31 +547,10 @@ fn verify_pos_vrf_block(
         })
         .ok_or_else(|| "Block signer is not an active validator".to_string())?;
 
-    let parent_vrf_public_key = if parent.protocol_version >= 5 {
-        let parent_signing_key = parent
-            .validator_signature
-            .get(..bleep_core::block::SPHINCS_PK_LEN)
-            .ok_or_else(|| "Parent block is missing its proposer signing key".to_string())?;
-        let parent_signing_key_id = hex::encode(parent_signing_key);
-        Some(
-            active_validators
-                .iter()
-                .find(|validator| {
-                    validator
-                        .signing_key_id
-                        .eq_ignore_ascii_case(&parent_signing_key_id)
-                })
-                .map(|validator| validator.vrf_public_key.as_slice())
-                .ok_or_else(|| "Parent proposer VRF key is not registered".to_string())?,
-        )
-    } else {
-        None
-    };
     let previous_randomness =
-        bleep_consensus::pos_engine::PoSConsensusEngine::randomness_from_parent_block(
-            parent,
-            parent_vrf_public_key,
-        )?;
+        bleep_consensus::pos_engine::PoSConsensusEngine::randomness_from_parent_hash(
+            &block.previous_hash,
+        );
 
     let stakes = active_validators
         .iter()
@@ -2958,7 +2937,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             continue;
                         }
                         if inbound_tx_pool.add_transaction(transaction).await {
-                            inbound_p2p_node.gossip.enqueue(msg, Some(peer_id));
+                            let plaintext = msg.payload.clone();
+                            inbound_p2p_node.gossip.enqueue_plaintext(
+                                msg,
+                                &plaintext,
+                                Some(peer_id),
+                            );
                         }
                         continue;
                     }
@@ -3300,34 +3284,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             else {
                                 continue;
                             };
-                            let parent_vrf_public_key = parent
-                                .validator_signature
-                                .get(..bleep_core::block::SPHINCS_PK_LEN)
-                                .and_then(|public_key| {
-                                    let signing_key_id = hex::encode(public_key);
-                                    active_validators
-                                        .iter()
-                                        .find(|validator| {
-                                            validator
-                                                .signing_key_id
-                                                .eq_ignore_ascii_case(&signing_key_id)
-                                        })
-                                        .map(|validator| validator.vrf_public_key.as_slice())
-                                });
                             let previous_randomness =
-                                match bleep_consensus::pos_engine::PoSConsensusEngine::randomness_from_parent_block(
-                                    &parent,
-                                    parent_vrf_public_key,
-                                ) {
-                                    Ok(randomness) => randomness,
-                                    Err(error) => {
-                                        warn!(
-                                            "[InboundBlockHandler] Cannot validate parent VRF for block {}: {}",
-                                            block.index, error
-                                        );
-                                        continue;
-                                    }
-                                };
+                                bleep_consensus::pos_engine::PoSConsensusEngine::randomness_from_parent_hash(
+                                    &block.previous_hash,
+                                );
                             let selected =
                                 bleep_consensus::pos_engine::PoSConsensusEngine::select_proposer(
                                     block.index,
@@ -3456,7 +3416,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                 &mut relayed_gossip_payloads,
                                 &mut gossip_relay_order,
                             ) {
-                                inbound_p2p_node.gossip.enqueue(msg, Some(peer_id));
+                                let plaintext = msg.payload.clone();
+                                inbound_p2p_node.gossip.enqueue_plaintext(
+                                    msg,
+                                    &plaintext,
+                                    Some(peer_id),
+                                );
                             }
                         }
                         continue;
@@ -3776,7 +3741,12 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             &mut relayed_gossip_payloads,
                             &mut gossip_relay_order,
                         ) {
-                            inbound_p2p_node.gossip.enqueue(msg, Some(peer_id));
+                            let plaintext = msg.payload.clone();
+                            inbound_p2p_node.gossip.enqueue_plaintext(
+                                msg,
+                                &plaintext,
+                                Some(peer_id),
+                            );
                         }
                     }
                 }

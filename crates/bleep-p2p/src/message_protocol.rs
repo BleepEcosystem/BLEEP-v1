@@ -209,6 +209,10 @@ impl MessageProtocol {
         self.sessions.contains_key(peer_id)
     }
 
+    pub fn invalidate_session(&self, peer_id: &NodeId) {
+        self.sessions.remove(peer_id);
+    }
+
     fn session_context(&self, peer_id: &NodeId) -> [u8; 64] {
         let (first, second) = if self.local_id.as_bytes() < peer_id.as_bytes() {
             (self.local_id.as_bytes(), peer_id.as_bytes())
@@ -344,6 +348,9 @@ impl MessageProtocol {
             self.peer_manager
                 .add_peer(remote.node_id.clone(), addr, verified_identity)
                 .await?;
+        } else {
+            self.peer_manager.refresh_peer_addr(&remote.node_id, addr);
+            self.invalidate_session(&remote.node_id);
         }
         let ciphertext = self.initiate_session(&remote.node_id, &remote.kyber_pubkey)?;
         Self::write_wire(
@@ -589,6 +596,10 @@ impl MessageProtocol {
                     self.peer_manager
                         .add_peer(hello.node_id.clone(), listen_addr, verified_identity)
                         .await?;
+                } else {
+                    self.peer_manager
+                        .refresh_peer_addr(&hello.node_id, listen_addr);
+                    self.invalidate_session(&hello.node_id);
                 }
                 Self::write_wire(
                     &mut stream,
@@ -639,12 +650,12 @@ impl MessageProtocol {
         }
 
         // Verify and decrypt
-        let plaintext = self
-            .open_message(&msg, &sender_pk)
-            .await
-            .inspect_err(|_e| {
-                self.peer_manager.record_failure(&sender_id);
-            })?;
+        let plaintext = self.open_message(&msg, &sender_pk).await.inspect_err(|e| {
+            if matches!(e, P2PError::DecryptionFailed) {
+                self.invalidate_session(&sender_id);
+            }
+            self.peer_manager.record_failure(&sender_id);
+        })?;
 
         self.peer_manager.record_success(&sender_id);
         self.peer_manager.record_message(&sender_id);

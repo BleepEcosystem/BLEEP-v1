@@ -50,6 +50,12 @@ The current block producer is capped at 24 transactions per block and PBFT
 proposals use binary encoding with a reserved frame-size margin. All validators
 in a private network must run the same PBFT wire-protocol version.
 
+For the Protocol V2 PBFT tag `BLEEP_PBFT_V2`, perform a coordinated halt and
+binary upgrade for every validator. Do not mix Protocol V1 and V2 validators
+on the same chain. Capture and verify the chain data directory, validator
+registry, and genesis configuration before the upgrade, then restart validators
+from the same final height.
+
 Check the node with:
 
 ```bash

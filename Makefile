@@ -9,7 +9,7 @@ build:
 
 # Run tests
 test:
-	cargo test --lib
+	cargo test --locked --workspace --all-features --jobs 1
 
 # Clean build artifacts
 clean:

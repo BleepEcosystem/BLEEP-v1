@@ -339,6 +339,19 @@ impl PeerManager {
         self.peers.get(id).map(|p| p.addr)
     }
 
+    /// Refresh a reconnected peer's routing information without admitting a
+    /// different identity or overwriting its trust state.
+    pub fn refresh_peer_addr(&self, id: &NodeId, addr: SocketAddr) -> bool {
+        let Some(mut peer) = self.peers.get_mut(id) else {
+            return false;
+        };
+        peer.addr = addr;
+        peer.touch();
+        drop(peer);
+        self.dht.store_peer_addr(id, &addr);
+        true
+    }
+
     pub fn all_peers(&self) -> Vec<PeerInfo> {
         self.peers.iter().map(|e| e.value().clone()).collect()
     }

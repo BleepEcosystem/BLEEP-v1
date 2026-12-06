@@ -120,8 +120,8 @@ is independently verified.
   the P2P frame budget under the supported block limit.
 - 🚩 Retry the identical block after PBFT proposal timeouts or implement and
   test a complete view change.
-- 🚩 Make pending nonce gaps admissible; capacity pressure must reject new
-  transactions rather than silently evict previously accepted ones.
+- ✅ Make pending nonce gaps admissible and evict lower-priority pending
+  transactions at capacity instead of silently rejecting admission.
 - 🚩 Verify load-generator inclusion against the canonical transaction ID and
   the explorer response schema.
 - 🚩 Document the per-pool 1 GiB accounted-byte limit and its interaction

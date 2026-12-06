@@ -431,19 +431,16 @@ impl BlockProducer {
                 bounded_count
             );
         }
-        if pending.is_empty() {
-            return Ok(None);
-        }
         let tx_count = pending.len();
 
         // ── 2: Read chain tip ─────────────────────────────────────────────────
-        let (next_height, prev_hash, parent_block) = {
+        let (next_height, prev_hash) = {
             let chain = self
                 .blockchain
                 .read()
                 .map_err(|e| format!("blockchain read lock: {}", e))?;
             match chain.latest_block() {
-                Some(tip) => (tip.index + 1, tip.compute_hash(), tip),
+                Some(tip) => (tip.index + 1, tip.compute_hash()),
                 None => return Err("Blockchain empty — genesis missing".into()),
             }
         };
@@ -461,34 +458,11 @@ impl BlockProducer {
                     id: validator.id.clone(),
                     stake: u64::try_from(validator.effective_stake()).unwrap_or(u64::MAX),
                     active: true,
-                    slashing_count: validator
-                        .double_sign_count
-                        .saturating_add(validator.equivocation_count)
-                        .saturating_add(validator.downtime_count),
+                    slashing_count: 0,
                     vrf_public_key: validator.vrf_public_key.clone(),
                 })
                 .collect();
-            let parent_vrf_public_key = parent_block
-                .validator_signature
-                .get(..bleep_core::block::SPHINCS_PK_LEN)
-                .and_then(|public_key| {
-                    let signing_key_id = hex::encode(public_key);
-                    active_identities
-                        .iter()
-                        .find(|validator| {
-                            validator
-                                .signing_key_id
-                                .eq_ignore_ascii_case(&signing_key_id)
-                        })
-                        .map(|validator| validator.vrf_public_key.as_slice())
-                });
-            let previous_randomness = PoSConsensusEngine::randomness_from_parent_block(
-                &parent_block,
-                parent_vrf_public_key,
-            )
-            .map_err(|error| {
-                format!("Cannot derive proposer randomness at height {next_height}: {error}")
-            })?;
+            let previous_randomness = PoSConsensusEngine::randomness_from_parent_hash(&prev_hash);
             let local_vrf_public_key =
                 PoSConsensusEngine::derive_vrf_public_key(&self.config.validator_sk)?;
             let local_identity = active_identities
