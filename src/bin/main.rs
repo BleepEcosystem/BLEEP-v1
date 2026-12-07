@@ -123,11 +123,17 @@ use bleep_rpc::{rpc_routes_with_state, RpcState};
 
 const GOSSIP_RELAY_CACHE_CAPACITY: usize = 16_384;
 const MAX_PENDING_BLOCK_GOSSIP: usize = 16;
-const PENDING_BLOCK_GOSSIP_TTL: Duration = Duration::from_secs(60);
 const BLOCK_SYNC_REQUEST_TYPE: &str = "BLEEP_BLOCK_SYNC_REQUEST_V1";
 const BLOCK_SYNC_RESPONSE_TYPE: &str = "BLEEP_BLOCK_SYNC_RESPONSE_V1";
-const BLOCK_SYNC_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const BLOCK_SYNC_SERVE_INTERVAL: Duration = Duration::from_millis(500);
+
+fn block_sync_retry_delay(attempt: u32) -> Duration {
+    let seconds = match attempt {
+        0..=4 => 1u64 << attempt,
+        _ => 30,
+    };
+    Duration::from_secs(seconds)
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct BlockSyncRequest {
@@ -151,7 +157,6 @@ fn request_canonical_block(p2p: &P2PNode, height: u64) -> Result<(), String> {
 }
 
 struct PendingBlockGossip {
-    received_at: Instant,
     peer_id: NodeId,
     message: SecureMessage,
 }
@@ -169,20 +174,13 @@ fn buffer_pending_block_gossip(
     if pending.len() >= MAX_PENDING_BLOCK_GOSSIP {
         return false;
     }
-    pending.insert(
-        key,
-        PendingBlockGossip {
-            received_at: Instant::now(),
-            peer_id,
-            message,
-        },
-    );
+    pending.insert(key, PendingBlockGossip { peer_id, message });
     true
 }
 
 fn collect_ready_pending_blocks(
     pending: &mut HashMap<(u64, String), PendingBlockGossip>,
-    now: Instant,
+    current_height: u64,
     is_finalized: impl Fn(u64, &str) -> bool,
 ) -> VecDeque<(NodeId, SecureMessage, Option<Vec<u8>>)> {
     let mut ready = VecDeque::new();
@@ -190,13 +188,13 @@ fn collect_ready_pending_blocks(
     for ((height, hash), buffered) in pending.drain() {
         if is_finalized(height, &hash) {
             ready.push_back((buffered.peer_id, buffered.message, None));
-        } else if now.duration_since(buffered.received_at) < PENDING_BLOCK_GOSSIP_TTL {
+        } else if height > current_height {
             retained.insert((height, hash), buffered);
         } else {
             warn!(
                 height,
                 block_hash = %hash,
-                "Discarding buffered block gossip after PBFT finality timeout"
+                "Discarding buffered block gossip below the canonical chain tip"
             );
         }
     }
@@ -691,6 +689,15 @@ mod gossip_relay_dedup_tests {
 mod pending_block_gossip_tests {
     use super::*;
 
+    #[test]
+    fn block_sync_retry_delay_backs_off_and_caps_at_thirty_seconds() {
+        assert_eq!(block_sync_retry_delay(0), Duration::from_secs(1));
+        assert_eq!(block_sync_retry_delay(1), Duration::from_secs(2));
+        assert_eq!(block_sync_retry_delay(4), Duration::from_secs(16));
+        assert_eq!(block_sync_retry_delay(5), Duration::from_secs(30));
+        assert_eq!(block_sync_retry_delay(100), Duration::from_secs(30));
+    }
+
     fn block_message(index: u64) -> (NodeId, SecureMessage, Block) {
         let block = Block::new(index, Vec::new(), "parent".into());
         let message = SecureMessage {
@@ -717,12 +724,10 @@ mod pending_block_gossip_tests {
             &block
         ));
 
-        assert!(
-            collect_ready_pending_blocks(&mut pending, Instant::now(), |_, _| false).is_empty()
-        );
+        assert!(collect_ready_pending_blocks(&mut pending, 0, |_, _| false).is_empty());
         assert_eq!(pending.len(), 1);
 
-        let ready = collect_ready_pending_blocks(&mut pending, Instant::now(), |height, hash| {
+        let ready = collect_ready_pending_blocks(&mut pending, 0, |height, hash| {
             height == block.index && hash == block.compute_hash()
         });
         assert!(pending.is_empty());
@@ -733,7 +738,7 @@ mod pending_block_gossip_tests {
     }
 
     #[test]
-    fn pending_block_buffer_is_bounded_and_expires_entries() {
+    fn pending_block_buffer_is_bounded_and_prunes_canonical_entries() {
         let mut pending = HashMap::new();
         for index in 1..=MAX_PENDING_BLOCK_GOSSIP as u64 {
             let (peer_id, message, block) = block_message(index);
@@ -752,13 +757,14 @@ mod pending_block_gossip_tests {
             &block
         ));
 
-        let expired_at = Instant::now() - PENDING_BLOCK_GOSSIP_TTL - Duration::from_secs(1);
-        for buffered in pending.values_mut() {
-            buffered.received_at = expired_at;
-        }
-        assert!(
-            collect_ready_pending_blocks(&mut pending, Instant::now(), |_, _| false).is_empty()
-        );
+        assert!(collect_ready_pending_blocks(&mut pending, 0, |_, _| false).is_empty());
+        assert_eq!(pending.len(), MAX_PENDING_BLOCK_GOSSIP);
+        assert!(collect_ready_pending_blocks(
+            &mut pending,
+            MAX_PENDING_BLOCK_GOSSIP as u64,
+            |_, _| { false }
+        )
+        .is_empty());
         assert!(pending.is_empty());
     }
 }
@@ -2854,6 +2860,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         let mut pending_block_retry = tokio::time::interval(Duration::from_secs(1));
         let mut sync_target_height = 0u64;
         let mut last_sync_request: Option<Instant> = None;
+        let mut sync_retry_attempt = 0u32;
         let mut last_sync_response: HashMap<NodeId, Instant> = HashMap::new();
         loop {
             let inbound = if let Some(ready) = ready_blocks.pop_front() {
@@ -2864,22 +2871,25 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         inbound.map(|(peer_id, msg, plaintext)| (peer_id, msg, Some(plaintext)))
                     }
                     _ = pending_block_retry.tick() => {
-                        ready_blocks.extend(collect_ready_pending_blocks(
-                            &mut pending_blocks,
-                            Instant::now(),
-                            |height, hash| inbound_pbft_finality.is_finalized(height, hash),
-                        ));
                         let local_height = inbound_blockchain
                             .read()
                             .unwrap()
                             .latest_block()
                             .map(|block| block.index)
                             .unwrap_or(0);
+                        ready_blocks.extend(collect_ready_pending_blocks(
+                            &mut pending_blocks,
+                            local_height,
+                            |height, hash| inbound_pbft_finality.is_finalized(height, hash),
+                        ));
                         if local_height >= sync_target_height {
                             sync_target_height = 0;
                             last_sync_request = None;
+                            sync_retry_attempt = 0;
                         } else if last_sync_request
-                            .is_none_or(|requested| requested.elapsed() >= BLOCK_SYNC_RETRY_INTERVAL)
+                            .is_none_or(|requested| {
+                                requested.elapsed() >= block_sync_retry_delay(sync_retry_attempt)
+                            })
                         {
                             let missing_height = local_height.saturating_add(1);
                             if let Err(error) =
@@ -2888,6 +2898,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                 warn!("[InboundBlockHandler] {error}");
                             } else {
                                 last_sync_request = Some(Instant::now());
+                                sync_retry_attempt = sync_retry_attempt.saturating_add(1);
                                 info!(
                                     missing_height,
                                     target_height = sync_target_height,
@@ -3126,7 +3137,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             warn!(
                                 "[InboundBlockHandler] Block sync certificate rejected at height {}: {}",
                                 response.block.index, error
-                            );
+                                              );
                             continue;
                         }
                         msg.message_type = MessageType::Block;
@@ -3406,9 +3417,15 @@ async fn run() -> Result<(), Box<dyn Error>> {
                         if let Err(e) = inbound_pbft_finality.receive_message(message) {
                             warn!("[InboundBlockHandler] PBFT message rejected: {}", e);
                         } else {
+                            let local_height = inbound_blockchain
+                                .read()
+                                .unwrap()
+                                .latest_block()
+                                .map(|block| block.index)
+                                .unwrap_or(0);
                             ready_blocks.extend(collect_ready_pending_blocks(
                                 &mut pending_blocks,
-                                Instant::now(),
+                                local_height,
                                 |height, hash| inbound_pbft_finality.is_finalized(height, hash),
                             ));
                             if should_relay_gossip_payload(
@@ -3496,9 +3513,15 @@ async fn run() -> Result<(), Box<dyn Error>> {
                     }
 
                     if !inbound_pbft_finality.is_finalized(block.index, &block.compute_hash()) {
+                        let local_height = inbound_blockchain
+                            .read()
+                            .unwrap()
+                            .latest_block()
+                            .map(|tip| tip.index)
+                            .unwrap_or(0);
                         let _ = collect_ready_pending_blocks(
                             &mut pending_blocks,
-                            Instant::now(),
+                            local_height,
                             |_, _| false,
                         );
                         if !buffer_pending_block_gossip(&mut pending_blocks, peer_id, msg, &block) {

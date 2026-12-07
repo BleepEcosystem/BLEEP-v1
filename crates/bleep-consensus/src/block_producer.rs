@@ -163,6 +163,9 @@ pub struct BlockProducer {
     block_tx: tokio::sync::broadcast::Sender<FinalizedBlock>,
     /// Live TPS benchmark — records wall-clock throughput from real block production.
     bench: PLMutex<PerformanceBenchmark>,
+    last_skip_logged_height: PLMutex<Option<u64>>,
+    slot_skips_total: std::sync::atomic::AtomicU64,
+    last_error: PLMutex<Option<String>>,
 }
 
 impl BlockProducer {
@@ -292,6 +295,9 @@ impl BlockProducer {
                 blocks_per_epoch: BLOCKS_PER_EPOCH,
                 block_tx,
                 bench,
+                last_skip_logged_height: PLMutex::new(None),
+                slot_skips_total: std::sync::atomic::AtomicU64::new(0),
+                last_error: PLMutex::new(None),
             },
             block_rx,
         )
@@ -309,6 +315,15 @@ impl BlockProducer {
     /// not the deterministic simulation.  Exposed via `GET /rpc/benchmark/latest`.
     pub fn benchmark_result(&self) -> crate::performance_bench::BenchmarkResult {
         self.bench.lock().result()
+    }
+
+    pub fn slot_skips_total(&self) -> u64 {
+        self.slot_skips_total
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn last_error_message(&self) -> Option<String> {
+        self.last_error.lock().clone()
     }
 
     /// Run the block production loop forever — call inside `tokio::spawn`.
@@ -329,6 +344,7 @@ impl BlockProducer {
             // owns this slot or a nonempty batch was entirely rejected.
             match self.produce_one().await {
                 Ok(Some(fb)) => {
+                    *self.last_error.lock() = None;
                     info!(
                         "⛏ Block {} | epoch={} | txs={} | gas={} | root={}",
                         fb.height,
@@ -340,7 +356,10 @@ impl BlockProducer {
                     let _ = self.block_tx.send(fb);
                 }
                 Ok(None) => {}
-                Err(e) => Self::report_production_error(e),
+                Err(e) => {
+                    *self.last_error.lock() = Some(e.clone());
+                    Self::report_production_error(e);
+                }
             }
         }
     }
@@ -462,6 +481,10 @@ impl BlockProducer {
                     vrf_public_key: validator.vrf_public_key.clone(),
                 })
                 .collect();
+            let active_validator_ids: Vec<_> = active_identities
+                .iter()
+                .map(|validator| validator.id.as_str())
+                .collect();
             let previous_randomness = PoSConsensusEngine::randomness_from_parent_hash(&prev_hash);
             let local_vrf_public_key =
                 PoSConsensusEngine::derive_vrf_public_key(&self.config.validator_sk)?;
@@ -518,12 +541,20 @@ impl BlockProducer {
             )
             .map_err(|e| format!("Proposer selection failed at height {next_height}: {e}"))?;
             if selected != self.config.validator_id {
-                debug!(
-                    height = next_height,
-                    selected,
-                    local = %self.config.validator_id,
-                    "Skipping block slot assigned to another validator"
-                );
+                let mut last_logged = self.last_skip_logged_height.lock();
+                if *last_logged != Some(next_height) {
+                    *last_logged = Some(next_height);
+                    self.slot_skips_total
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    warn!(
+                        height = next_height,
+                        selected_proposer = %selected,
+                        local = %self.config.validator_id,
+                        live_validators = ?active_validator_ids,
+                        peer_count = self.p2p.as_ref().map_or(0, |p2p| p2p.peer_count()),
+                        "Skipping slot; selected proposer is another validator"
+                    );
+                }
                 return Ok(None);
             }
             if !registry.get(&selected).is_some_and(|validator| {

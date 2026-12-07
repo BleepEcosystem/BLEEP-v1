@@ -16,7 +16,7 @@ async fn main() {
 }
 
 async fn run_p2p_node() -> Result<(), Box<dyn Error>> {
-    let config = P2PNodeConfig::default();
+    let config = P2PNodeConfig::from_env().map_err(std::io::Error::other)?;
     let (_node, _handle) = P2PNode::start(config).await?;
     info!("🔗 P2P Node initialized.");
     Ok(())

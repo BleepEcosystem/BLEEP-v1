@@ -123,7 +123,45 @@ pub const MAX_PENDING_NONCE_GAP: u64 = 64;
 /// One extra slot lets the missing lowest nonce arrive after the full gap.
 pub const MAX_PENDING_PER_SENDER: usize = MAX_PENDING_NONCE_GAP as usize + 1;
 /// Accounted transaction bytes per pool; excludes container and allocator overhead.
-pub const MAX_POOL_BYTES: usize = 1024 * 1024 * 1024;
+pub const MAX_POOL_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_POOL_ENTRIES: usize = 20_000;
+pub(crate) const MAX_CONFIGURED_POOL_BYTES: usize = 1024 * 1024 * 1024;
+pub(crate) const MAX_CONFIGURED_POOL_ENTRIES: usize = 100_000;
+
+pub(crate) fn configured_pool_limits(
+    requested_entries: usize,
+    requested_bytes: usize,
+) -> (usize, usize) {
+    let max_entries = configured_pool_limit(
+        "BLEEP_MEMPOOL_MAX_ENTRIES",
+        requested_entries.min(MAX_POOL_ENTRIES),
+        MAX_CONFIGURED_POOL_ENTRIES,
+    );
+    let max_bytes = configured_pool_limit(
+        "BLEEP_MEMPOOL_MAX_BYTES",
+        requested_bytes.min(MAX_POOL_BYTES),
+        MAX_CONFIGURED_POOL_BYTES,
+    );
+    (max_entries, max_bytes)
+}
+
+fn configured_pool_limit(name: &str, requested: usize, ceiling: usize) -> usize {
+    let default = requested.min(ceiling);
+    match std::env::var(name) {
+        Ok(value) => match value.parse::<usize>() {
+            Ok(limit) => limit.min(ceiling),
+            Err(error) => {
+                log::error!("Ignoring invalid {name}={value:?}: {error}");
+                default
+            }
+        },
+        Err(std::env::VarError::NotPresent) => default,
+        Err(error) => {
+            log::error!("Unable to read {name}: {error}");
+            default
+        }
+    }
+}
 /// Maximum compact transaction payload size for a single P2P frame.
 pub const MAX_TRANSACTION_BYTES: usize = 60 * 1024;
 pub const MIN_TRANSACTION_FEE: u64 = 1;

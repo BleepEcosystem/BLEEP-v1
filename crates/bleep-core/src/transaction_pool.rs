@@ -1,8 +1,9 @@
 //! # TransactionPool
 //!
 use crate::transaction::{
-    compact_transaction_size, compare_fee_priority, pending_admission_allowed, transaction_size,
-    ZKTransaction, MAX_POOL_BYTES, MAX_TRANSACTION_BYTES, MIN_TRANSACTION_FEE,
+    compact_transaction_size, compare_fee_priority, configured_pool_limits,
+    pending_admission_allowed, transaction_size, ZKTransaction, MAX_POOL_BYTES,
+    MAX_TRANSACTION_BYTES, MIN_TRANSACTION_FEE,
 };
 use bleep_state::state_manager::StateManager;
 use hex;
@@ -30,6 +31,7 @@ pub struct TransactionPool {
     chain_id: String,
     /// Maximum number of pending transactions.
     max_size: usize,
+    max_bytes: usize,
     state: Option<Arc<StateMutex<StateManager>>>,
     pool_bytes: AtomicUsize,
 }
@@ -75,11 +77,14 @@ impl TransactionPool {
         chain_id: impl Into<String>,
         state: Option<Arc<StateMutex<StateManager>>>,
     ) -> Arc<Self> {
+        let (configured_entries, configured_bytes) =
+            configured_pool_limits(max_size, MAX_POOL_BYTES);
         Arc::new(Self {
-            pool: Mutex::new(Vec::with_capacity(max_size.min(65_536))),
+            pool: Mutex::new(Vec::with_capacity(configured_entries.min(65_536))),
             seen_hashes: Mutex::new(HashSet::new()),
             chain_id: chain_id.into(),
-            max_size,
+            max_size: configured_entries,
+            max_bytes: configured_bytes,
             state,
             pool_bytes: AtomicUsize::new(0),
         })
@@ -214,7 +219,7 @@ impl TransactionPool {
             return false;
         }
         let transaction_bytes = transaction_size(&transaction);
-        if transaction_bytes > MAX_POOL_BYTES {
+        if transaction_bytes > self.max_bytes {
             return false;
         }
         let projected_count = pool.len().saturating_add(1);
@@ -222,34 +227,15 @@ impl TransactionPool {
             .pool_bytes
             .load(Ordering::Relaxed)
             .saturating_add(transaction_bytes);
-        if projected_count > self.max_size || projected_bytes > MAX_POOL_BYTES {
-            let required_bytes = projected_bytes.saturating_sub(MAX_POOL_BYTES);
-            let mut evicted_bytes = 0usize;
-            let mut evicted_count = 0usize;
-            let eviction_index = 0usize;
-            while eviction_index < pool.len()
-                && (pool.len().saturating_sub(evicted_count) >= self.max_size
-                    || evicted_bytes < required_bytes)
-            {
-                let tx = pool.pop().expect("eviction candidate exists");
-                evicted_count += 1;
-                evicted_bytes = evicted_bytes.saturating_add(transaction_size(&tx));
-                let tx_hash = transaction_payload_hash(&tx);
-                seen.remove(&tx_hash);
-                let serialized_key = durable_transaction_key(&tx.get_hash());
-                if let Err(error) = state.update_application_data(&[(serialized_key, None)]) {
-                    log::warn!("[TxPool] Could not remove evicted transaction durably: {error}");
-                }
-            }
-            if pool.len() >= self.max_size || evicted_bytes < required_bytes {
-                log::warn!("[TxPool] Rejected transaction: no safe eviction candidate");
-                return false;
-            }
-            log::info!(
-                "[TxPool] Evicted {evicted_count} lower-priority transaction(s) for capacity"
+        if projected_count > self.max_size || projected_bytes > self.max_bytes {
+            log::warn!(
+                "[TxPool] Rejected transaction: mempool saturated (pending={}, pending_bytes={}, max_entries={}, max_bytes={})",
+                pool.len(),
+                self.pool_bytes.load(Ordering::Relaxed),
+                self.max_size,
+                self.max_bytes
             );
-            self.pool_bytes
-                .store(pool_size_bytes(&pool), Ordering::Relaxed);
+            return false;
         }
         let mut changes = Vec::with_capacity(1);
         let serialized = match serde_json::to_vec(&transaction) {
@@ -411,6 +397,14 @@ impl TransactionPool {
         self.pool.lock().await.len()
     }
 
+    pub fn pending_bytes(&self) -> usize {
+        self.pool_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn capacity(&self) -> (usize, usize) {
+        (self.max_size, self.max_bytes)
+    }
+
     /// Return the next contiguous nonce for a sender, including pending transactions.
     pub async fn next_nonce(&self, sender: &str, committed_nonce: u64) -> Option<u64> {
         let pool = self.pool.lock().await;
@@ -424,6 +418,7 @@ impl TransactionPool {
         while pending_nonces.contains(&next_nonce) {
             next_nonce = next_nonce.checked_add(1)?;
         }
+
         Some(next_nonce)
     }
 
@@ -888,7 +883,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capacity_eviction_replaces_lower_fee_transaction() {
+    async fn capacity_rejects_new_transaction_without_dropping_accepted_one() {
         let (low_pk, low_sk) = generate_tx_keypair();
         let low_sender = bleep_crypto::derive_account_address(&low_pk);
         let low_fee = make_signed_tx_with_key(
@@ -924,11 +919,11 @@ mod tests {
             .expect("fund high-fee sender");
         let pool = TransactionPool::new_with_state(1, bleep_crypto::DEFAULT_CHAIN_ID, Some(state));
         assert!(pool.add_transaction(low_fee.clone()).await);
-        assert!(pool.add_transaction(high_fee.clone()).await);
+        assert!(!pool.add_transaction(high_fee.clone()).await);
         let retained = pool.get_transactions().await;
         assert_eq!(retained.len(), 1);
-        assert_eq!(retained[0].sender, high_fee.sender);
-        assert_ne!(retained[0].sender, low_fee.sender);
+        assert_eq!(retained[0].sender, low_fee.sender);
+        assert_ne!(retained[0].sender, high_fee.sender);
     }
 
     #[tokio::test]

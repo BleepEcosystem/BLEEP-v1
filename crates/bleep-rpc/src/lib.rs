@@ -35,7 +35,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use warp::Filter;
+use warp::{Filter, Reply};
 
 use bleep_auth::{admin_login_signing_payload, AuthError, AuthService, Permission, SessionClaims};
 use bleep_core::{transaction_pool::TransactionPool, Blockchain};
@@ -279,6 +279,14 @@ struct HealthResp {
     status: &'static str,
     height: u64,
     peers: usize,
+    tip_hash: Option<String>,
+    tip_age_secs: Option<u64>,
+    blocks_per_min_5m: f64,
+    proposer_for_next_height: Option<String>,
+    peer_count_live: usize,
+    pool_pending_count: usize,
+    pool_pending_bytes: usize,
+    last_error: Option<String>,
     uptime_secs: u64,
     version: &'static str,
     chain_id: String,
@@ -341,6 +349,31 @@ impl TxReq {
 struct TxResp {
     tx_id: String,
     status: &'static str,
+}
+
+fn mempool_saturated_response(pending: usize) -> Result<warp::reply::Response, warp::Rejection> {
+    let body = serde_json::to_string(&serde_json::json!({
+        "error": "mempool saturated",
+        "pending": pending,
+        "retry_after_secs": 5,
+    }))
+    .map_err(|error| {
+        log::error!("Failed to serialize mempool saturation response: {error}");
+        warp::reject::reject()
+    })?;
+    let response = warp::http::Response::builder()
+        .status(warp::http::StatusCode::TOO_MANY_REQUESTS)
+        .header(warp::http::header::RETRY_AFTER, "5")
+        .header(warp::http::header::CONTENT_TYPE, "application/json")
+        .body(body)
+        .unwrap_or_else(|error| {
+            log::error!("Failed to build mempool saturation response: {error}");
+            warp::http::Response::builder()
+                .status(warp::http::StatusCode::INTERNAL_SERVER_ERROR)
+                .body(String::new())
+                .expect("static response status is valid")
+        });
+    Ok(response.into_response())
 }
 
 #[derive(Serialize)]
@@ -629,16 +662,106 @@ pub fn rpc_routes_with_state(
     let health = warp::path!("rpc" / "health")
         .and(warp::get())
         .and(with_rpc_state(rpc.clone()))
-        .map(|st: RpcState| {
-            warp::reply::json(&HealthResp {
-                status: "ok",
+        .and_then(|st: RpcState| async move {
+            let now = now_secs();
+            let mut tip_hash = None;
+            let mut tip_age_secs = None;
+            let mut blocks_per_min_5m = 0.0;
+            let mut proposer_for_next_height = None;
+            let tip_data = st
+                .blockchain
+                .as_ref()
+                .and_then(|blockchain| blockchain.read().ok())
+                .and_then(|chain| {
+                    chain.latest_block().map(|tip| {
+                        let hash = tip.compute_hash();
+                        let recent_blocks = chain
+                            .chain
+                            .iter()
+                            .rev()
+                            .take_while(|block| {
+                                block.timestamp >= now.saturating_sub(300)
+                                    && block.timestamp <= now
+                            })
+                            .count();
+                        (tip.index, tip.timestamp, hash, recent_blocks)
+                    })
+                });
+            if let Some((tip_height, tip_timestamp, hash, recent_blocks)) = tip_data {
+                tip_hash = Some(hash.clone());
+                tip_age_secs = Some(now.saturating_sub(tip_timestamp));
+                blocks_per_min_5m = recent_blocks as f64 / 5.0;
+
+                if let Some(registry) = st.validator_registry.as_ref() {
+                    let stakes = registry
+                        .lock()
+                        .get_active_validators()
+                        .into_iter()
+                        .filter_map(|validator| {
+                            Some(bleep_consensus::pos_engine::ValidatorStake {
+                                id: validator.id.clone(),
+                                stake: u64::try_from(validator.effective_stake()).ok()?,
+                                active: true,
+                                slashing_count: 0,
+                                vrf_public_key: validator.vrf_public_key.clone(),
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    let parent_randomness =
+                        bleep_consensus::pos_engine::PoSConsensusEngine::randomness_from_parent_hash(
+                            &hash,
+                        );
+                    proposer_for_next_height =
+                        bleep_consensus::pos_engine::PoSConsensusEngine::select_proposer(
+                            tip_height.saturating_add(1),
+                            &stakes,
+                            &parent_randomness,
+                        )
+                        .ok();
+                }
+            }
+            let pool_pending_count = match st.transaction_pool.as_ref() {
+                Some(pool) => pool.pool_size().await,
+                None => 0,
+            };
+            let pool_pending_bytes = st
+                .transaction_pool
+                .as_ref()
+                .map_or(0, |pool| pool.pending_bytes());
+            let peer_count_live = st
+                .p2p_node
+                .as_ref()
+                .map_or_else(
+                    || st.peer_count.load(std::sync::atomic::Ordering::Relaxed),
+                    |node| node.live_healthy_peer_count(std::time::Duration::from_secs(30)),
+                );
+            let last_error = st
+                .block_producer
+                .as_ref()
+                .and_then(|producer| producer.last_error_message());
+            let status = if tip_age_secs.is_none_or(|age| age > 60) {
+                "degraded"
+            } else {
+                "ok"
+            };
+
+            Ok::<_, std::convert::Infallible>(warp::reply::json(&HealthResp {
+                status,
                 height: st.chain_height.load(std::sync::atomic::Ordering::Relaxed),
                 peers: st.peer_count.load(std::sync::atomic::Ordering::Relaxed),
+                tip_hash,
+                tip_age_secs,
+                blocks_per_min_5m,
+                proposer_for_next_height,
+                peer_count_live,
+                pool_pending_count,
+                pool_pending_bytes,
+                last_error,
                 uptime_secs: st.uptime_secs(),
                 version: env!("CARGO_PKG_VERSION"),
                 chain_id: std::env::var("BLEEP_CHAIN_ID")
                     .unwrap_or_else(|_| bleep_crypto::DEFAULT_CHAIN_ID.to_string()),
-            })
+            }))
         });
 
     // GET /rpc/telemetry
@@ -690,10 +813,13 @@ pub fn rpc_routes_with_state(
                             tx_id: "error".to_string(),
                             status: "TransactionPool not attached to RPC state",
                         });
-                        return Ok::<_, warp::Rejection>(warp::reply::with_status(
-                            resp,
-                            warp::http::StatusCode::SERVICE_UNAVAILABLE,
-                        ));
+                        return Ok::<_, warp::Rejection>(
+                            warp::reply::with_status(
+                                resp,
+                                warp::http::StatusCode::SERVICE_UNAVAILABLE,
+                            )
+                            .into_response(),
+                        );
                     }
                 };
 
@@ -720,10 +846,10 @@ pub fn rpc_routes_with_state(
                             status: "timestamp_outside_configured_replay_window",
                         });
                         log::warn!("RPC transaction rejected: {error}");
-                        return Ok::<_, warp::Rejection>(warp::reply::with_status(
-                            resp,
-                            warp::http::StatusCode::BAD_REQUEST,
-                        ));
+                        return Ok::<_, warp::Rejection>(
+                            warp::reply::with_status(resp, warp::http::StatusCode::BAD_REQUEST)
+                                .into_response(),
+                        );
                     }
                 }
 
@@ -734,16 +860,28 @@ pub fn rpc_routes_with_state(
                             log::error!(
                                 "Failed to encode accepted transaction for gossip: {error}"
                             );
-                            return Ok::<_, warp::Rejection>(warp::reply::with_status(
-                                warp::reply::json(&TxResp {
-                                    tx_id: "error".to_string(),
-                                    status: "encoding_failed",
-                                }),
-                                warp::http::StatusCode::INTERNAL_SERVER_ERROR,
-                            ));
+                            return Ok::<_, warp::Rejection>(
+                                warp::reply::with_status(
+                                    warp::reply::json(&TxResp {
+                                        tx_id: "error".to_string(),
+                                        status: "encoding_failed",
+                                    }),
+                                    warp::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                )
+                                .into_response(),
+                            );
                         }
                     };
                 let tx_id = tx.get_hash();
+
+                let pending = pool.pool_size().await;
+                let pending_bytes = pool.pending_bytes();
+                let (max_entries, max_bytes) = pool.capacity();
+                let transaction_bytes = bleep_core::transaction::transaction_size(&tx);
+                let projected_bytes = pending_bytes.saturating_add(transaction_bytes);
+                if pending >= max_entries || projected_bytes > max_bytes {
+                    return Ok::<_, warp::Rejection>(mempool_saturated_response(pending)?);
+                }
 
                 // Try to add transaction to pool
                 let admitted = pool.add_transaction(tx).await;
@@ -756,19 +894,38 @@ pub fn rpc_routes_with_state(
                         tx_id,
                         status: "accepted_durable",
                     });
-                    Ok(warp::reply::with_status(
-                        resp,
-                        warp::http::StatusCode::ACCEPTED,
-                    ))
+                    Ok(
+                        warp::reply::with_status(resp, warp::http::StatusCode::ACCEPTED)
+                            .into_response(),
+                    )
                 } else {
-                    let resp = warp::reply::json(&TxResp {
-                        tx_id: "rejected".to_string(),
-                        status: "validation_failed",
-                    });
-                    Ok(warp::reply::with_status(
-                        resp,
-                        warp::http::StatusCode::BAD_REQUEST,
-                    ))
+                    let pending = pool.pool_size().await;
+                    let pending_bytes = pool.pending_bytes();
+                    if pending >= max_entries
+                        || pending_bytes.saturating_add(transaction_bytes) > max_bytes
+                    {
+                        return Ok(mempool_saturated_response(pending)?);
+                    }
+                    let body = serde_json::to_string(&serde_json::json!({
+                        "tx_id": tx_id,
+                        "error": "transaction validation or admission failed",
+                    }))
+                    .map_err(|error| {
+                        log::error!("Failed to serialize transaction rejection response: {error}");
+                        warp::reject::reject()
+                    })?;
+                    let response = warp::http::Response::builder()
+                        .status(warp::http::StatusCode::UNPROCESSABLE_ENTITY)
+                        .header(warp::http::header::CONTENT_TYPE, "application/json")
+                        .body(body)
+                        .unwrap_or_else(|error| {
+                            log::error!("Failed to build transaction rejection response: {error}");
+                            warp::http::Response::builder()
+                                .status(warp::http::StatusCode::INTERNAL_SERVER_ERROR)
+                                .body(String::new())
+                                .expect("static response status is valid")
+                        });
+                    Ok(response.into_response())
                 }
             },
         );
@@ -893,6 +1050,8 @@ pub fn rpc_routes_with_state(
 
     // GET /rpc/tx/status/{id}
     let tx_status = warp::path!("rpc" / "tx" / "status" / String)
+        .or(warp::path!("rpc" / "tx" / String / "status"))
+        .unify()
         .and(warp::get())
         .and(with_rpc_state(rpc.clone()))
         .and_then(|tx_id: String, st: RpcState| async move {
@@ -4451,9 +4610,11 @@ fn metrics_prometheus(
     state: Arc<RpcState>,
 ) -> impl Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone {
     warp::path!("metrics")
+        .or(warp::path!("rpc" / "metrics"))
+        .unify()
         .and(warp::get())
         .and(with_arc_state(state))
-        .map(|st: Arc<RpcState>| {
+        .and_then(|st: Arc<RpcState>| async move {
             let height = st.chain_height.load(std::sync::atomic::Ordering::Relaxed);
             let blocks = st
                 .blocks_produced
@@ -4482,6 +4643,18 @@ fn metrics_prometheus(
                     .saturating_mul(100)
                     / disk_total_bytes
             };
+            let pool_pending_count = match st.transaction_pool.as_ref() {
+                Some(pool) => pool.pool_size().await,
+                None => 0,
+            };
+            let pool_pending_bytes = st
+                .transaction_pool
+                .as_ref()
+                .map_or(0, |pool| pool.pending_bytes());
+            let slot_skips_total = st
+                .block_producer
+                .as_ref()
+                .map_or(0, |producer| producer.slot_skips_total());
 
             let body = format!(
                 r#"# HELP bleep_chain_height Current canonical chain height (block number).
@@ -4499,6 +4672,18 @@ bleep_transactions_processed_total {txs}
 # HELP bleep_peer_count Current number of connected P2P peers.
 # TYPE bleep_peer_count gauge
 bleep_peer_count {peers}
+
+# HELP bleep_mempool_pending_transactions Current pending transaction count.
+# TYPE bleep_mempool_pending_transactions gauge
+bleep_mempool_pending_transactions {pool_pending_count}
+
+# HELP bleep_mempool_pending_bytes Current accounted pending transaction bytes.
+# TYPE bleep_mempool_pending_bytes gauge
+bleep_mempool_pending_bytes {pool_pending_bytes}
+
+# HELP bleep_slot_skips_total Total per-height proposer slot skips.
+# TYPE bleep_slot_skips_total counter
+bleep_slot_skips_total {slot_skips_total}
 
 # HELP bleep_node_uptime_seconds Seconds since node startup.
 # TYPE bleep_node_uptime_seconds counter
@@ -4530,11 +4715,13 @@ bleep_disk_usage_percent {disk_usage_percent}
 "#
             );
 
-            warp::http::Response::builder()
-                .status(200)
-                .header("content-type", "text/plain; version=0.0.4; charset=utf-8")
-                .body(body)
-                .unwrap()
+            Ok::<_, std::convert::Infallible>(
+                warp::http::Response::builder()
+                    .status(200)
+                    .header("content-type", "text/plain; version=0.0.4; charset=utf-8")
+                    .body(body)
+                    .unwrap(),
+            )
         })
 }
 
@@ -5027,6 +5214,7 @@ mod tests {
             listen_addr: first_addr,
             bootstrap_peers: Vec::new(),
             peer_manager_config: PeerManagerConfig::default(),
+            identity_path: None,
         })
         .await
         .expect("start RPC node");
@@ -5038,6 +5226,7 @@ mod tests {
                 sphincs_pubkey: Vec::new(),
             }],
             peer_manager_config: PeerManagerConfig::default(),
+            identity_path: None,
         })
         .await
         .expect("start receiving peer");
@@ -5563,6 +5752,63 @@ mod tests {
         assert!(body.contains("bleep_disk_free_bytes 150"));
         assert!(body.contains("bleep_disk_total_bytes 1000"));
         assert!(body.contains("bleep_disk_usage_percent 85"));
+    }
+
+    #[tokio::test]
+    async fn health_reports_a_stale_tip_and_prometheus_alias_is_available() {
+        let state_manager = Arc::new(Mutex::new(StateManager::new()));
+        let tx_pool = TransactionPool::new(10);
+        let mut genesis = Block::genesis();
+        genesis.timestamp = now_secs().saturating_sub(600);
+        let blockchain = Arc::new(RwLock::new(Blockchain::new(
+            genesis,
+            CoreBlockchainState::with_state_manager(Arc::clone(&state_manager)),
+            tx_pool.clone(),
+        )));
+        let rpc = RpcState::new()
+            .with_state_manager(state_manager)
+            .with_transaction_pool(tx_pool)
+            .with_blockchain(blockchain);
+        let routes = rpc_routes_with_state(rpc);
+
+        let health = request()
+            .method("GET")
+            .path("/rpc/health")
+            .reply(&routes)
+            .await;
+        assert_eq!(health.status(), warp::http::StatusCode::OK);
+        let health: serde_json::Value =
+            serde_json::from_slice(health.body()).expect("valid health JSON");
+        assert_eq!(health["status"], "degraded");
+        assert!(health["tip_age_secs"].as_u64().unwrap() >= 600);
+        assert_eq!(health["blocks_per_min_5m"], 0.0);
+        assert_eq!(health["pool_pending_count"], 0);
+        assert_eq!(health["pool_pending_bytes"], 0);
+
+        let metrics = request()
+            .method("GET")
+            .path("/rpc/metrics")
+            .reply(&routes)
+            .await;
+        assert_eq!(metrics.status(), warp::http::StatusCode::OK);
+        let body = std::str::from_utf8(metrics.body()).expect("metrics body");
+        assert!(body.contains("bleep_mempool_pending_transactions 0"));
+        assert!(body.contains("bleep_slot_skips_total 0"));
+    }
+
+    #[tokio::test]
+    async fn mempool_saturation_response_is_retryable_and_client_visible() {
+        let route = warp::any()
+            .map(|| mempool_saturated_response(17).expect("saturation response should serialize"));
+        let response = request().reply(&route).await;
+
+        assert_eq!(response.status(), warp::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(response.headers().get("retry-after").unwrap(), "5");
+        let body: serde_json::Value =
+            serde_json::from_slice(response.body()).expect("valid saturation JSON");
+        assert_eq!(body["error"], "mempool saturated");
+        assert_eq!(body["pending"], 17);
+        assert_eq!(body["retry_after_secs"], 5);
     }
 }
 

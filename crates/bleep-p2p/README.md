@@ -98,6 +98,7 @@ Transport-layer framing and authentication:
 | `listen_addr` | `0.0.0.0:7700` | TCP listen address |
 | `bootstrap_peers` | `[]` | Initial peers for DHT seeding |
 | `max_peers` | `50` | Maximum connected peers |
+| `identity_path` | `None` | Optional persistent identity file; omitted paths generate an ephemeral identity |
 | `gossip_fanout` | `8` | Plumtree eager-push fanout |
 | `enable_onion` | `false` | Enable onion routing (opt-in) |
 | `quantum_mode` | `true` | Use PQC for all sessions (always enabled in production) |
@@ -111,6 +112,8 @@ The node binary also reads these environment variables:
 |---|---|---|
 | `BLEEP_P2P_LISTEN_ADDR` | `0.0.0.0:7700` | TCP listen address |
 | `BLEEP_P2P_SEEDS` | empty | Comma-separated `host:port` addresses for authenticated outbound bootstrap dialing |
+| `BLEEP_P2P_IDENTITY_PATH` | `$BLEEP_DATA_DIR/p2p/identity-<port>.bin`, or `$HOME/.bleep/p2p/identity-<port>.bin` | Owner-only persistent node identity used across restarts |
+| `BLEEP_DATA_DIR` | `$HOME/.bleep` | Data directory used for the default persistent P2P identity path |
 
 For example, start a node that listens publicly and dials two known peers:
 
@@ -124,6 +127,11 @@ Each successful seed connection performs the challenge-response identity
 admission and Kyber session exchange before adding the peer to the local
 Kademlia routing table. Seed addresses must be reachable from the node; public
 keys are learned and their NodeId/key binding is verified during the handshake.
+Production binaries load this path through `P2PNodeConfig::from_env`; library
+callers using `P2PNodeConfig::default()` should set `identity_path` when they
+need identity continuity across restarts.
+Keep the identity file on durable storage and restrict access to the node's OS
+account. Removing it intentionally creates a new network identity.
 
 ---
 

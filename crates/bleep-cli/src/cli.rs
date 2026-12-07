@@ -17,7 +17,6 @@
 
 use anyhow::{anyhow, Result};
 use clap::Parser;
-use std::net::SocketAddr;
 use std::sync::Arc;
 use zeroize::Zeroizing;
 
@@ -54,7 +53,6 @@ use bleep_zkp::Verifier as ZkVerifier;
 
 /// Default RPC endpoint (override via BLEEP_RPC env var).
 const DEFAULT_RPC: &str = "http://127.0.0.1:8545";
-const DEFAULT_P2P_LISTEN_ADDR: &str = "0.0.0.0:7700";
 
 fn wallet_password(confirm: bool) -> Result<Zeroizing<String>> {
     if let Ok(password) = std::env::var("BLEEP_WALLET_PASSWORD") {
@@ -120,15 +118,8 @@ async fn run(cmd: Commands) -> Result<()> {
     match cmd {
         // ── Node start ────────────────────────────────────────────────────
         Commands::StartNode => {
-            let listen_addr = std::env::var("BLEEP_P2P_LISTEN_ADDR")
-                .unwrap_or_else(|_| DEFAULT_P2P_LISTEN_ADDR.to_string())
-                .parse::<SocketAddr>()
-                .map_err(|e| anyhow!("Invalid BLEEP_P2P_LISTEN_ADDR: {}", e))?;
-
-            let config = P2PNodeConfig {
-                listen_addr,
-                ..Default::default()
-            };
+            let config = P2PNodeConfig::from_env().map_err(|error| anyhow!(error))?;
+            let listen_addr = config.listen_addr;
 
             let (node, handle) = P2PNode::start(config).await?;
             println!(

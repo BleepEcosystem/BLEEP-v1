@@ -20,6 +20,9 @@ use pqcrypto_traits::{
 };
 use rand::RngCore;
 use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::Path;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{P2PError, P2PResult};
@@ -304,6 +307,120 @@ impl NodeIdentity {
         }
     }
 
+    pub fn load_or_generate(path: impl AsRef<Path>) -> P2PResult<Self> {
+        let path = path.as_ref();
+        if path.exists() {
+            return Self::load(path);
+        }
+
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent)?;
+        }
+
+        let identity = Self::generate();
+        let persisted = PersistedNodeIdentity {
+            version: 1,
+            sphincs_public_key: identity.identity_keypair.public_key_bytes(),
+            sphincs_secret_key: identity.identity_keypair.secret_key.expose().to_vec(),
+            kyber_public_key: identity.kyber_keypair.public_key.0.clone(),
+            kyber_secret_key: identity.kyber_keypair.secret_key.expose().to_vec(),
+        };
+        let bytes = bincode::serde::encode_to_vec(&persisted, bincode::config::standard())
+            .map_err(|error| P2PError::Serialization(error.to_string()))?;
+
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+
+        match options.open(path) {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
+                    drop(file);
+                    let _ = fs::remove_file(path);
+                    return Err(P2PError::Io(error));
+                }
+                Ok(identity)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Self::load(path),
+            Err(error) => Err(P2PError::Io(error)),
+        }
+    }
+
+    fn load(path: &Path) -> P2PResult<Self> {
+        let file = File::open(path)?;
+        let metadata = file.metadata()?;
+        if metadata.len() > 16 * 1024 {
+            return Err(P2PError::Crypto(
+                "Persisted P2P identity exceeds the maximum supported size".into(),
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.mode() & 0o077 != 0 {
+                return Err(P2PError::Crypto(
+                    "Persisted P2P identity permissions must be restricted to the owner".into(),
+                ));
+            }
+        }
+
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        file.take(16 * 1024 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > 16 * 1024 {
+            return Err(P2PError::Crypto(
+                "Persisted P2P identity exceeds the maximum supported size".into(),
+            ));
+        }
+        let (persisted, consumed): (PersistedNodeIdentity, usize) =
+            bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
+                .map_err(|error| P2PError::Serialization(error.to_string()))?;
+        if consumed != bytes.len() || persisted.version != 1 {
+            return Err(P2PError::Crypto(
+                "Persisted P2P identity has an unsupported format".into(),
+            ));
+        }
+
+        let sphincs_public = sphincs::PublicKey::from_bytes(&persisted.sphincs_public_key)
+            .map_err(|error| P2PError::Crypto(format!("SPHINCS+ public key parse: {error}")))?;
+        let sphincs_secret = SphincsSecretKey::from_bytes(&persisted.sphincs_secret_key)?;
+        let identity_keypair = SphincsKeypair {
+            public_key: SphincsPublicKey(sphincs_public.as_bytes().to_vec()),
+            secret_key: sphincs_secret,
+        };
+        let challenge = b"BLEEP persisted P2P identity validation";
+        sphincs_verify(
+            challenge,
+            &identity_keypair.sign(challenge),
+            &identity_keypair.public_key_bytes(),
+        )?;
+
+        let kyber_public = mlkem1024::PublicKey::from_bytes(&persisted.kyber_public_key)
+            .map_err(|error| P2PError::Crypto(format!("ML-KEM public key parse: {error}")))?;
+        let kyber_secret = KyberSecretKey::from_bytes(&persisted.kyber_secret_key)?;
+        let (ciphertext, shared_secret) = kyber_encapsulate(kyber_public.as_bytes())?;
+        if kyber_decapsulate(&ciphertext, kyber_secret.expose())? != shared_secret {
+            return Err(P2PError::Crypto(
+                "Persisted ML-KEM public and secret keys do not match".into(),
+            ));
+        }
+
+        Ok(NodeIdentity {
+            sphincs_keypair: identity_keypair.clone(),
+            identity_keypair,
+            kyber_keypair: KyberKeypair {
+                public_key: KyberPublicKey(kyber_public.as_bytes().to_vec()),
+                secret_key: kyber_secret,
+            },
+        })
+    }
+
     /// Derive the NodeId from the SPHINCS+ public key.
     pub fn node_id(&self) -> crate::types::NodeId {
         crate::types::NodeId::from_bytes(&self.identity_keypair.public_key_bytes())
@@ -318,6 +435,15 @@ impl NodeIdentity {
     pub fn sign_sphincs(&self, message: &[u8]) -> P2PResult<Vec<u8>> {
         sphincs_sign(message, self.identity_keypair.secret_key.expose())
     }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PersistedNodeIdentity {
+    version: u8,
+    sphincs_public_key: Vec<u8>,
+    sphincs_secret_key: Vec<u8>,
+    kyber_public_key: Vec<u8>,
+    kyber_secret_key: Vec<u8>,
 }
 
 #[cfg(test)]
@@ -405,5 +531,27 @@ mod tests {
         let message = b"single-key identity proof";
         let signature = id.sign_sphincs(message).unwrap();
         sphincs_verify(message, &signature, &id.identity_keypair.public_key_bytes()).unwrap();
+    }
+
+    #[test]
+    fn persisted_node_identity_is_stable_and_owner_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("p2p-identity.bin");
+        let first = NodeIdentity::load_or_generate(&path).unwrap();
+        let restored = NodeIdentity::load_or_generate(&path).unwrap();
+
+        assert_eq!(first.node_id(), restored.node_id());
+        assert_eq!(
+            first.kyber_keypair.public_key.0,
+            restored.kyber_keypair.public_key.0
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
     }
 }
