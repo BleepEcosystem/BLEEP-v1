@@ -422,15 +422,15 @@ impl StateManager {
         e.dirty = true;
     }
 
-    fn debug_assert_account_balance_view(&self, address: &str, balance: u128) {
+    fn debug_assert_account_balance_view(&self, _address: &str, _balance: u128) {
         #[cfg(debug_assertions)]
         {
-            let balance_view = u64::try_from(balance)
+            let balance_view = u64::try_from(_balance)
                 .expect("StateManager balance exceeds the u64 blockchain balance view");
             debug_assert_eq!(
                 u128::from(balance_view),
-                balance,
-                "balance view drift for {address}"
+                _balance,
+                "balance view drift for {_address}"
             );
         }
     }

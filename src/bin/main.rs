@@ -1217,6 +1217,46 @@ fn private_loopback_clock_override_enabled(
     Ok(true)
 }
 
+fn configure_terminal_development_defaults() {
+    if std::env::var_os("BLEEP_NETWORK_MODE").is_none() {
+        std::env::set_var("BLEEP_NETWORK_MODE", "dev");
+        info!("No BLEEP_NETWORK_MODE configured; using isolated development mode");
+    }
+    if std::env::var_os(SINGLE_NODE_DEV_MODE_ENV).is_none()
+        && std::env::var("BLEEP_NETWORK_MODE")
+            .ok()
+            .is_some_and(|mode| {
+                matches!(
+                    mode.trim().to_ascii_lowercase().as_str(),
+                    "dev" | "development" | "test"
+                )
+            })
+    {
+        std::env::set_var(SINGLE_NODE_DEV_MODE_ENV, "true");
+    }
+    if std::env::var_os("BLEEP_P2P_LISTEN_ADDR").is_none() {
+        std::env::set_var("BLEEP_P2P_LISTEN_ADDR", "127.0.0.1:7700");
+    }
+    if std::env::var_os("BLEEP_RPC_LISTEN_ADDR").is_none() {
+        std::env::set_var("BLEEP_RPC_LISTEN_ADDR", "127.0.0.1:8545");
+    }
+    if std::env::var_os("BLEEP_STATE_DIR").is_none() {
+        if let Some(home) = std::env::var_os("HOME") {
+            std::env::set_var(
+                "BLEEP_STATE_DIR",
+                Path::new(&home).join(".bleep").join("dev-state"),
+            );
+        }
+    }
+    if std::env::var_os("BLEEP_JWT_SECRET").is_none() {
+        let mut secret = vec![0u8; 32];
+        let mut rng = rand::rngs::OsRng;
+        rand::RngCore::fill_bytes(&mut rng, &mut secret);
+        std::env::set_var("BLEEP_JWT_SECRET", general_purpose::STANDARD.encode(secret));
+        warn!("No BLEEP_JWT_SECRET configured; generated an ephemeral development secret");
+    }
+}
+
 fn embedded_network_config(network_mode: Option<&str>) -> Result<&'static str, std::io::Error> {
     let default_mode = if cfg!(feature = "mainnet") {
         "mainnet"
@@ -1869,6 +1909,7 @@ mod committed_block_tests {
 }
 
 async fn run() -> Result<(), Box<dyn Error>> {
+    configure_terminal_development_defaults();
     let network_config = load_network_config()?;
     let snapshot_interval = snapshot_interval_from_env()?;
     let snapshot_retain = snapshot_retain_from_env()?;
@@ -3291,10 +3332,9 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                 }
                                 continue;
                             }
-                            let Some(parent) = inbound_blockchain.read().unwrap().latest_block()
-                            else {
+                            if inbound_blockchain.read().unwrap().latest_block().is_none() {
                                 continue;
-                            };
+                            }
                             let previous_randomness =
                                 bleep_consensus::pos_engine::PoSConsensusEngine::randomness_from_parent_hash(
                                     &block.previous_hash,
