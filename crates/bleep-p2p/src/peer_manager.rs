@@ -364,6 +364,18 @@ impl PeerManager {
             .collect()
     }
 
+    pub fn live_healthy_peer_count(&self, max_age: Duration) -> usize {
+        let now = unix_now();
+        self.peers
+            .iter()
+            .filter(|entry| {
+                let peer = entry.value();
+                peer.status == PeerStatus::Healthy
+                    && now.saturating_sub(peer.last_seen) <= max_age.as_secs()
+            })
+            .count()
+    }
+
     /// Peers that are authenticated and can participate in network traffic,
     /// even before they have reached the Healthy threshold.
     pub fn eligible_peers(&self) -> Vec<PeerInfo> {
@@ -515,6 +527,20 @@ mod tests {
         let id = add_test_peer(&pm, 1).await;
         let peer = pm.get_peer(&id).unwrap();
         assert_eq!(peer.id, id);
+    }
+
+    #[tokio::test]
+    async fn live_healthy_peer_count_excludes_stale_sessions() {
+        let (pm, _rx) = make_test_pm();
+        let id = add_test_peer(&pm, 42).await;
+        {
+            let mut peer = pm.peers.get_mut(&id).expect("admitted peer");
+            peer.status = PeerStatus::Healthy;
+            peer.last_seen = unix_now().saturating_sub(31);
+        }
+        assert_eq!(pm.live_healthy_peer_count(Duration::from_secs(30)), 0);
+        pm.touch(&id);
+        assert_eq!(pm.live_healthy_peer_count(Duration::from_secs(30)), 1);
     }
 
     #[tokio::test]

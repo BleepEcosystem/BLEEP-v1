@@ -43,11 +43,13 @@ bleep-rpc
 | `GET` | `/rpc/explorer/transaction/{hash}` | Confirmed transaction details |
 | `GET` | `/rpc/explorer/address/{address}` | Live account balance, nonce, and node height |
 | `GET` | `/rpc/explorer/validators` | Active validators from the live validator registry |
-| `GET` | `/rpc/health` | Node status, height, and configured chain ID |
+| `GET` | `/rpc/health` | Node status, canonical tip/hash age, recent block rate, next proposer, live peers, mempool usage, and latest producer error |
+| `GET` | `/metrics`, `/rpc/metrics` | Prometheus metrics for chain, peers, mempool, slot skips, and disk usage |
 | `GET` | `/rpc/state/{address}` | Live balance & nonce |
 | `GET` | `/rpc/proof/{address}` | Sparse Merkle inclusion proof |
 | `POST` | `/rpc/tx` | Submit a signed transaction; returns its canonical transaction ID when durably admitted |
 | `GET` | `/rpc/tx/history` | Pending transaction IDs |
+| `GET` | `/rpc/tx/status/{hash}`, `/rpc/tx/{hash}/status` | Current pending/finalized/not-found transaction state |
 | `GET` | `/rpc/tx/receipt/{hash}` | Finalized receipt for a transaction included in the canonical chain |
 | `POST` | `/rpc/validator/stake` | Queue a signed stake transaction for block inclusion |
 | `POST` | `/rpc/validator/unstake` | Not implemented; returns `501` until consensus-based exits are supported |
@@ -71,6 +73,15 @@ not attached; it does not fabricate demo blocks or validators. Block and
 transaction history currently comes from the node's in-memory canonical chain,
 so a deployment that needs historical queries across restarts should connect a
 durable indexer/API before exposing the explorer publicly.
+
+The transaction pool is bounded to 64 MiB and at most 20,000 entries by
+default (the main node currently requests 10,000). Nodes may lower or raise
+these defaults with `BLEEP_MEMPOOL_MAX_BYTES` and
+`BLEEP_MEMPOOL_MAX_ENTRIES` (hard-capped at 1 GiB and 100,000 entries). New
+transactions are rejected rather than evicting already-accepted transactions.
+Capacity rejections return HTTP 429 with `Retry-After: 5`; clients should retry
+with backoff and check `/rpc/tx/{hash}/status` for current pending/finalized
+state. The status route does not yet retain historical dropped/expired reasons.
 
 ### Wallet and transaction submission
 

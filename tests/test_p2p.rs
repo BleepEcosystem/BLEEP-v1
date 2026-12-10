@@ -10,6 +10,7 @@ async fn start_node(port: u16) -> (Arc<P2PNode>, NodeHandle) {
         listen_addr: SocketAddr::from(([127, 0, 0, 1], port)),
         bootstrap_peers: vec![],
         peer_manager_config: Default::default(),
+        identity_path: None,
     };
     P2PNode::start(config)
         .await

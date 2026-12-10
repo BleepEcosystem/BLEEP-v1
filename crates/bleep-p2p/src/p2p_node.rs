@@ -21,6 +21,7 @@
 //! ```
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
@@ -48,6 +49,8 @@ pub struct P2PNodeConfig {
     pub bootstrap_peers: Vec<BootstrapPeer>,
     /// Peer manager configuration.
     pub peer_manager_config: PeerManagerConfig,
+    /// Persistent identity file. `None` generates an ephemeral identity.
+    pub identity_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -63,6 +66,7 @@ impl Default for P2PNodeConfig {
             listen_addr: SocketAddr::from(([0, 0, 0, 0], 7700)),
             bootstrap_peers: vec![],
             peer_manager_config: PeerManagerConfig::default(),
+            identity_path: None,
         }
     }
 }
@@ -90,6 +94,24 @@ impl P2PNodeConfig {
                 });
             }
         }
+        config.identity_path = Some(match std::env::var_os("BLEEP_P2P_IDENTITY_PATH") {
+            Some(path) => PathBuf::from(path),
+            None => {
+                let data_dir = match std::env::var_os("BLEEP_DATA_DIR") {
+                    Some(path) => PathBuf::from(path),
+                    None => std::env::var_os("HOME")
+                        .map(PathBuf::from)
+                        .ok_or_else(|| {
+                            "HOME or BLEEP_DATA_DIR must be set for persistent P2P identity"
+                                .to_string()
+                        })?
+                        .join(".bleep"),
+                };
+                data_dir
+                    .join("p2p")
+                    .join(format!("identity-{}.bin", config.listen_addr.port()))
+            }
+        });
         Ok(config)
     }
 }
@@ -113,8 +135,10 @@ impl P2PNode {
     /// Construct and start the node.  Returns the node and a handle to all
     /// background tasks that the caller should await / abort on shutdown.
     pub async fn start(config: P2PNodeConfig) -> P2PResult<(Arc<Self>, NodeHandle)> {
-        // Generate node identity
-        let identity = Arc::new(NodeIdentity::generate());
+        let identity = Arc::new(match config.identity_path.as_ref() {
+            Some(path) => NodeIdentity::load_or_generate(path)?,
+            None => NodeIdentity::generate(),
+        });
         let node_id = identity.node_id();
 
         info!(node_id = %node_id, listen = %config.listen_addr, "Starting BLEEP P2P node");
@@ -330,6 +354,10 @@ impl P2PNode {
         self.peer_manager.healthy_peers().len()
     }
 
+    pub fn live_healthy_peer_count(&self, max_age: std::time::Duration) -> usize {
+        self.peer_manager.live_healthy_peer_count(max_age)
+    }
+
     pub async fn find_closest(&self, target: &NodeId, k: usize) -> Vec<PeerInfo> {
         self.peer_manager.find_closest(target, k).await
     }
@@ -365,6 +393,7 @@ mod tests {
             listen_addr: format!("127.0.0.1:{port}").parse().unwrap(),
             bootstrap_peers: vec![],
             peer_manager_config: PeerManagerConfig::default(),
+            identity_path: None,
         };
         P2PNode::start(config).await.unwrap()
     }
@@ -384,6 +413,7 @@ mod tests {
                 })
                 .collect(),
             peer_manager_config: PeerManagerConfig::default(),
+            identity_path: None,
         };
         P2PNode::start(config).await.unwrap()
     }
@@ -394,6 +424,25 @@ mod tests {
         assert_eq!(node.node_id.as_bytes().len(), 32);
         assert_eq!(node.peer_count(), 0);
         handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn configured_identity_survives_node_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = P2PNodeConfig {
+            listen_addr: "127.0.0.1:0".parse().unwrap(),
+            identity_path: Some(directory.path().join("identity.bin")),
+            ..P2PNodeConfig::default()
+        };
+        let (first, first_handle) = P2PNode::start(config.clone()).await.unwrap();
+        let first_id = first.node_id.clone();
+        let first_key = first.identity.kyber_keypair.public_key.0.clone();
+        first_handle.shutdown().await;
+
+        let (restarted, restarted_handle) = P2PNode::start(config).await.unwrap();
+        assert_eq!(restarted.node_id, first_id);
+        assert_eq!(restarted.identity.kyber_keypair.public_key.0, first_key);
+        restarted_handle.shutdown().await;
     }
 
     #[tokio::test]
@@ -452,6 +501,7 @@ mod tests {
                 sphincs_pubkey: vec![],
             }],
             peer_manager_config: PeerManagerConfig::default(),
+            identity_path: None,
         };
         let (node_a, handle_a) = P2PNode::start(config).await.unwrap();
 

@@ -1,6 +1,6 @@
 use crate::block::{SPHINCS_PK_LEN, SPHINCS_SIG_LEN};
 use crate::transaction::{
-    compact_transaction_size, compare_fee_priority, pending_admission_allowed, transaction_size,
+    compact_transaction_size, configured_pool_limits, pending_admission_allowed, transaction_size,
     ZKTransaction, MAX_POOL_BYTES, MAX_TRANSACTION_BYTES, MIN_TRANSACTION_FEE,
 };
 use bleep_state::state_manager::StateManager;
@@ -12,7 +12,7 @@ use tokio::sync::Mutex;
 
 /// Maximum pending transactions and corresponding seen IDs retained by the
 /// P2P-facing mempool.
-pub const MAX_MEMPOOL_ENTRIES: usize = 100_000;
+pub const MAX_MEMPOOL_ENTRIES: usize = crate::transaction::MAX_POOL_ENTRIES;
 
 type SenderPublicKeyResolver = dyn Fn(&str, &[u8]) -> Option<Vec<u8>> + Send + Sync + 'static;
 
@@ -23,6 +23,7 @@ pub struct Mempool {
     chain_id: String,
     sender_public_key: Arc<SenderPublicKeyResolver>,
     max_entries: usize,
+    max_bytes: usize,
     state: Option<Arc<StateMutex<StateManager>>>,
     pool_bytes: AtomicUsize,
 }
@@ -55,12 +56,14 @@ impl Mempool {
         max_entries: usize,
         state: Option<Arc<StateMutex<StateManager>>>,
     ) -> Arc<Self> {
+        let (max_entries, max_bytes) = configured_pool_limits(max_entries, MAX_POOL_BYTES);
         Arc::new(Self {
             transactions: Mutex::new(HashMap::new()),
             seen_transactions: Mutex::new(HashSet::new()),
             chain_id,
             sender_public_key,
             max_entries,
+            max_bytes,
             state,
             pool_bytes: AtomicUsize::new(0),
         })
@@ -184,7 +187,7 @@ impl Mempool {
             return false;
         }
         let transaction_bytes = transaction_size(&transaction);
-        if transaction_bytes > MAX_POOL_BYTES {
+        if transaction_bytes > self.max_bytes {
             return false;
         }
         let projected_count = transactions.len().saturating_add(1);
@@ -192,41 +195,15 @@ impl Mempool {
             .pool_bytes
             .load(Ordering::Relaxed)
             .saturating_add(transaction_bytes);
-        if projected_count > self.max_entries || projected_bytes > MAX_POOL_BYTES {
-            let required_bytes = projected_bytes.saturating_sub(MAX_POOL_BYTES);
-            let mut evicted_bytes = 0usize;
-            let mut evicted_ids = Vec::new();
-            let mut candidates: Vec<(String, ZKTransaction)> = transactions
-                .iter()
-                .map(|(id, tx)| (id.clone(), tx.clone()))
-                .collect();
-            candidates.sort_by(|(_, left), (_, right)| compare_fee_priority(left, right));
-
-            for (id, tx) in candidates {
-                if evicted_ids.len() >= 1
-                    && projected_count.saturating_sub(evicted_ids.len()) <= self.max_entries
-                    && evicted_bytes >= required_bytes
-                {
-                    break;
-                }
-                evicted_ids.push(id);
-                evicted_bytes = evicted_bytes.saturating_add(transaction_size(&tx));
-            }
-            if evicted_ids.is_empty()
-                || projected_count.saturating_sub(evicted_ids.len()) > self.max_entries
-                || evicted_bytes < required_bytes
-            {
-                log::warn!("Mempool rejected transaction: capacity limit reached");
-                return false;
-            }
-            for id in evicted_ids {
-                if let Some(evicted) = transactions.remove(&id) {
-                    seen_transactions.remove(&id);
-                    self.pool_bytes
-                        .fetch_sub(transaction_size(&evicted), Ordering::Relaxed);
-                }
-            }
-            log::info!("Mempool evicted lower-priority transaction(s) for capacity");
+        if projected_count > self.max_entries || projected_bytes > self.max_bytes {
+            log::warn!(
+                "Mempool rejected transaction: saturated (pending={}, pending_bytes={}, max_entries={}, max_bytes={})",
+                transactions.len(),
+                self.pool_bytes.load(Ordering::Relaxed),
+                self.max_entries,
+                self.max_bytes
+            );
+            return false;
         }
 
         self.pool_bytes
@@ -405,7 +382,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mempool_capacity_evicts_before_rejecting() {
+    async fn mempool_capacity_rejects_without_dropping_accepted_transactions() {
         let mempool = mempool_with_capacity(2);
         let first = signed_transaction("recipient-a", 10, 0);
         fund(&mempool, &first);
@@ -415,7 +392,7 @@ mod tests {
         assert!(mempool.add_transaction(second).await);
         let third = signed_transaction("recipient-c", 12, 0);
         fund(&mempool, &third);
-        assert!(mempool.add_transaction(third).await);
+        assert!(!mempool.add_transaction(third).await);
         assert_eq!(mempool.transactions.lock().await.len(), 2);
         assert_eq!(mempool.seen_transactions.lock().await.len(), 2);
     }
