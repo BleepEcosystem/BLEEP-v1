@@ -123,8 +123,9 @@ use bleep_rpc::{rpc_routes_with_state, RpcState};
 
 const GOSSIP_RELAY_CACHE_CAPACITY: usize = 16_384;
 const MAX_PENDING_BLOCK_GOSSIP: usize = 16;
-const BLOCK_SYNC_REQUEST_TYPE: &str = "BLEEP_BLOCK_SYNC_REQUEST_V1";
-const BLOCK_SYNC_RESPONSE_TYPE: &str = "BLEEP_BLOCK_SYNC_RESPONSE_V1";
+const MAX_BLOCK_SYNC_AHEAD: u64 = 10_000;
+const BLOCK_SYNC_REQUEST_TYPE: &str = "BLEEP_BLOCK_SYNC_REQUEST_V2";
+const BLOCK_SYNC_RESPONSE_TYPE: &str = "BLEEP_BLOCK_SYNC_RESPONSE_V2";
 const BLOCK_SYNC_SERVE_INTERVAL: Duration = Duration::from_millis(500);
 
 fn block_sync_retry_delay(attempt: u32) -> Duration {
@@ -142,8 +143,9 @@ struct BlockSyncRequest {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct BlockSyncResponse {
-    block: Block,
-    certificate: bleep_consensus::PbftFinalityCertificate,
+    tip_height: u64,
+    block: Option<Block>,
+    certificate: Option<bleep_consensus::PbftFinalityCertificate>,
 }
 
 fn request_canonical_block(p2p: &P2PNode, height: u64) -> Result<(), String> {
@@ -1217,20 +1219,28 @@ fn private_loopback_clock_override_enabled(
     Ok(true)
 }
 
+fn should_default_single_node_dev_mode(
+    network_mode: Option<&str>,
+    seed_peers: Option<&str>,
+) -> bool {
+    let is_development_network = network_mode
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|mode| matches!(mode.as_str(), "dev" | "development" | "test"));
+    let has_seed_peers =
+        seed_peers.is_some_and(|seeds| seeds.split(',').any(|seed| !seed.trim().is_empty()));
+    is_development_network && !has_seed_peers
+}
+
 fn configure_terminal_development_defaults() {
     if std::env::var_os("BLEEP_NETWORK_MODE").is_none() {
         std::env::set_var("BLEEP_NETWORK_MODE", "dev");
         info!("No BLEEP_NETWORK_MODE configured; using isolated development mode");
     }
+    let network_mode = std::env::var("BLEEP_NETWORK_MODE").ok();
+    let seed_peers = std::env::var("BLEEP_P2P_SEEDS").ok();
     if std::env::var_os(SINGLE_NODE_DEV_MODE_ENV).is_none()
-        && std::env::var("BLEEP_NETWORK_MODE")
-            .ok()
-            .is_some_and(|mode| {
-                matches!(
-                    mode.trim().to_ascii_lowercase().as_str(),
-                    "dev" | "development" | "test"
-                )
-            })
+        && should_default_single_node_dev_mode(network_mode.as_deref(), seed_peers.as_deref())
     {
         std::env::set_var(SINGLE_NODE_DEV_MODE_ENV, "true");
     }
@@ -1578,6 +1588,20 @@ mod epoch_config_tests {
         assert!(single_node_dev_mode_enabled(Some("test"), Some("1")).unwrap());
         assert!(single_node_dev_mode_enabled(Some("mainnet"), Some("true")).is_err());
         assert!(single_node_dev_mode_enabled(Some("dev"), Some("yes")).is_err());
+    }
+
+    #[test]
+    fn seeded_dev_test_network_defaults_to_multi_node_mode() {
+        assert!(should_default_single_node_dev_mode(Some("dev"), None));
+        assert!(should_default_single_node_dev_mode(
+            Some("test"),
+            Some(" , ")
+        ));
+        assert!(!should_default_single_node_dev_mode(
+            Some("test"),
+            Some("127.0.0.1:7700")
+        ));
+        assert!(!should_default_single_node_dev_mode(Some("mainnet"), None));
     }
 
     #[test]
@@ -2899,7 +2923,14 @@ async fn run() -> Result<(), Box<dyn Error>> {
         let mut pending_blocks = HashMap::new();
         let mut ready_blocks = VecDeque::new();
         let mut pending_block_retry = tokio::time::interval(Duration::from_secs(1));
-        let mut sync_target_height = 0u64;
+        let startup_height = inbound_blockchain
+            .read()
+            .unwrap()
+            .latest_block()
+            .map(|block| block.index)
+            .unwrap_or(0);
+        let mut sync_target_height = startup_height.saturating_add(1);
+        let mut sync_target_known = false;
         let mut last_sync_request: Option<Instant> = None;
         let mut sync_retry_attempt = 0u32;
         let mut last_sync_response: HashMap<NodeId, Instant> = HashMap::new();
@@ -2923,12 +2954,13 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             local_height,
                             |height, hash| inbound_pbft_finality.is_finalized(height, hash),
                         ));
-                        if local_height >= sync_target_height {
-                            sync_target_height = 0;
+                        if sync_target_known && local_height >= sync_target_height {
+                            sync_target_height = local_height;
                             last_sync_request = None;
                             sync_retry_attempt = 0;
-                        } else if last_sync_request
-                            .is_none_or(|requested| {
+                        }
+                        if (!sync_target_known || local_height < sync_target_height)
+                            && last_sync_request.is_none_or(|requested| {
                                 requested.elapsed() >= block_sync_retry_delay(sync_retry_attempt)
                             })
                         {
@@ -3029,38 +3061,46 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             continue;
                         }
                         last_sync_response.insert(peer_id.clone(), now);
-                        let block = inbound_blockchain
-                            .read()
-                            .unwrap()
-                            .get_block_by_index(request.height);
-                        let Some(block) = block else {
-                            continue;
+                        let (tip_height, block) = {
+                            let chain = inbound_blockchain.read().unwrap();
+                            (
+                                chain.latest_block().map(|block| block.index).unwrap_or(0),
+                                chain.get_block_by_index(request.height),
+                            )
                         };
-                        let certificate_bytes = match inbound_state
-                            .lock()
-                            .canonical_block_finality_certificate(request.height)
-                        {
-                            Ok(Some(bytes)) => bytes,
-                            Ok(None) => continue,
-                            Err(error) => {
-                                warn!(
-                                    "[InboundBlockHandler] Failed loading certificate for block {}: {}",
-                                    request.height, error
-                                );
-                                continue;
+                        let certificate = if block.is_some() {
+                            let certificate_bytes = match inbound_state
+                                .lock()
+                                .canonical_block_finality_certificate(request.height)
+                            {
+                                Ok(Some(bytes)) => bytes,
+                                Ok(None) => continue,
+                                Err(error) => {
+                                    warn!(
+                                        "[InboundBlockHandler] Failed loading certificate for block {}: {}",
+                                        request.height, error
+                                    );
+                                    continue;
+                                }
+                            };
+                            match serde_json::from_slice(&certificate_bytes) {
+                                Ok(certificate) => Some(certificate),
+                                Err(error) => {
+                                    warn!(
+                                        "[InboundBlockHandler] Persisted certificate for block {} is invalid: {}",
+                                        request.height, error
+                                    );
+                                    continue;
+                                }
                             }
+                        } else {
+                            None
                         };
-                        let certificate = match serde_json::from_slice(&certificate_bytes) {
-                            Ok(certificate) => certificate,
-                            Err(error) => {
-                                warn!(
-                                    "[InboundBlockHandler] Persisted certificate for block {} is invalid: {}",
-                                    request.height, error
-                                );
-                                continue;
-                            }
+                        let response = BlockSyncResponse {
+                            tip_height,
+                            block,
+                            certificate,
                         };
-                        let response = BlockSyncResponse { block, certificate };
                         let payload = match bincode::serde::encode_to_vec(
                             &response,
                             bincode::config::standard(),
@@ -3115,9 +3155,29 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                 continue;
                             }
                         };
-                        if response.block.chain_id != inbound_chain_id
-                            || response
-                                .block
+                        let local_height = inbound_blockchain
+                            .read()
+                            .unwrap()
+                            .latest_block()
+                            .map(|block| block.index)
+                            .unwrap_or(0);
+                        let bounded_tip = response
+                            .tip_height
+                            .min(local_height.saturating_add(MAX_BLOCK_SYNC_AHEAD));
+                        sync_target_height = if sync_target_known {
+                            sync_target_height.max(bounded_tip)
+                        } else {
+                            bounded_tip
+                        };
+                        sync_target_known = true;
+                        let (Some(block), Some(certificate)) =
+                            (response.block, response.certificate)
+                        else {
+                            continue;
+                        };
+                        if response.tip_height < block.index
+                            || block.chain_id != inbound_chain_id
+                            || block
                                 .transactions
                                 .iter()
                                 .any(|tx| tx.chain_id != inbound_chain_id)
@@ -3127,16 +3187,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             );
                             continue;
                         }
-                        let tip_height = inbound_blockchain
-                            .read()
-                            .unwrap()
-                            .latest_block()
-                            .map(|block| block.index)
-                            .unwrap_or(0);
-                        if response.block.index <= tip_height {
+                        if block.index <= local_height {
                             continue;
                         }
-                        if response.block.index != tip_height.saturating_add(1) {
+                        if block.index != local_height.saturating_add(1) {
                             continue;
                         }
                         let committee_keys = inbound_validators
@@ -3171,19 +3225,19 @@ async fn run() -> Result<(), Box<dyn Error>> {
                             }
                         }
                         if let Err(error) = inbound_pbft_finality.accept_finality_certificate(
-                            &response.block,
-                            response.certificate,
+                            &block,
+                            certificate,
                             &committee_keys,
                         ) {
                             warn!(
                                 "[InboundBlockHandler] Block sync certificate rejected at height {}: {}",
-                                response.block.index, error
+                                                  block.index, error
                                               );
                             continue;
                         }
                         msg.message_type = MessageType::Block;
                         msg.payload = match bincode::serde::encode_to_vec(
-                            &response.block,
+                            &block,
                             bincode::config::standard(),
                         ) {
                             Ok(payload) => payload,
@@ -3324,6 +3378,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                     && matches!(signed_by_active_proposer, Ok(true))
                                 {
                                     sync_target_height = sync_target_height.max(block.index);
+                                    sync_target_known = true;
                                 } else {
                                     warn!(
                                         "[InboundBlockHandler] Ignoring unauthenticated future PBFT proposal {}",
@@ -3543,6 +3598,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
                                 .is_ok_and(|valid| valid)
                         {
                             sync_target_height = sync_target_height.max(block.index);
+                            sync_target_known = true;
                         } else {
                             warn!(
                                 "[InboundBlockHandler] Ignoring unauthenticated future block {}",

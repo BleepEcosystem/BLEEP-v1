@@ -765,7 +765,7 @@ impl LivePbftFinality {
             ));
         }
         if let Some(p2p) = &self.p2p {
-            p2p.broadcast(MessageType::Custom(PBFT_MESSAGE_TYPE.to_string()), payload);
+            p2p.broadcast_priority(MessageType::Custom(PBFT_MESSAGE_TYPE.to_string()), payload);
         }
         Ok(())
     }

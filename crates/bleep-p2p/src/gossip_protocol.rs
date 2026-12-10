@@ -7,6 +7,7 @@
 //! - Anti-flood: per-peer message-rate tracking via PeerScoring.
 //! - All outbound messages are sealed via MessageProtocol (AES-GCM + SPHINCS+).
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,6 +30,7 @@ const EAGER_FANOUT: usize = 8;
 const SEEN_CACHE_CAPACITY: usize = 16_384;
 /// How often the gossip background loop ticks.
 const GOSSIP_TICK: Duration = Duration::from_millis(200);
+const MAX_PRIORITY_BURST: usize = 16;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // MESSAGE ID
@@ -58,8 +60,9 @@ pub struct GossipProtocol {
     message_protocol: Arc<MessageProtocol>,
     /// LRU cache of already-seen message IDs (prevents re-broadcast).
     seen: Arc<Mutex<LruCache<[u8; 32], ()>>>,
-    /// Pending messages to be spread on the next tick.
-    pub(crate) pending: Arc<Mutex<Vec<PendingMessage>>>,
+    /// Regular messages wait behind consensus/control traffic.
+    pub(crate) pending: Arc<Mutex<VecDeque<PendingMessage>>>,
+    priority_pending: Arc<Mutex<VecDeque<PendingMessage>>>,
 }
 
 impl GossipProtocol {
@@ -73,7 +76,8 @@ impl GossipProtocol {
             seen: Arc::new(Mutex::new(LruCache::new(unsafe {
                 std::num::NonZeroUsize::new_unchecked(SEEN_CACHE_CAPACITY)
             }))),
-            pending: Arc::new(Mutex::new(Vec::new())),
+            pending: Arc::new(Mutex::new(VecDeque::new())),
+            priority_pending: Arc::new(Mutex::new(VecDeque::new())),
         })
     }
 
@@ -81,6 +85,16 @@ impl GossipProtocol {
     /// (to avoid echoing back).
     pub fn enqueue(&self, msg: SecureMessage, exclude: Option<NodeId>) {
         let id = message_id(&msg);
+        self.enqueue_deduplicated(id, (msg, exclude, None), false);
+    }
+
+    /// Enqueue consensus/control traffic ahead of bulk transaction gossip.
+    pub fn enqueue_priority(&self, msg: SecureMessage, exclude: Option<NodeId>) {
+        let id = message_id(&msg);
+        self.enqueue_deduplicated(id, (msg, exclude, None), true);
+    }
+
+    fn enqueue_deduplicated(&self, id: [u8; 32], pending_message: PendingMessage, priority: bool) {
         let mut seen = self.seen.lock();
         if seen.contains(&id) {
             debug!("GossipProtocol: dropping duplicate message");
@@ -89,7 +103,11 @@ impl GossipProtocol {
         seen.put(id, ());
         drop(seen);
 
-        self.pending.lock().push((msg, exclude, None));
+        if priority {
+            self.priority_pending.lock().push_back(pending_message);
+        } else {
+            self.pending.lock().push_back(pending_message);
+        }
     }
 
     /// Enqueue a decrypted plaintext message with canonical deduplication.
@@ -101,16 +119,22 @@ impl GossipProtocol {
         h.update(format!("{:?}", msg.message_type).as_bytes());
         h.update(plaintext);
         let id: [u8; 32] = h.finalize().into();
-        let mut seen = self.seen.lock();
-        if seen.contains(&id) {
-            debug!("GossipProtocol: dropping duplicate plaintext message");
-            return;
+        self.enqueue_deduplicated(id, (msg, exclude, Some(plaintext.to_vec())), false);
+    }
+
+    fn pop_next_pending(&self, priority_streak: &mut usize) -> Option<PendingMessage> {
+        let mut priority = self.priority_pending.lock();
+        let mut regular = self.pending.lock();
+        if !priority.is_empty() && (*priority_streak < MAX_PRIORITY_BURST || regular.is_empty()) {
+            *priority_streak += 1;
+            return priority.pop_front();
         }
-        seen.put(id, ());
-        drop(seen);
-        self.pending
-            .lock()
-            .push((msg, exclude, Some(plaintext.to_vec())));
+        if let Some(message) = regular.pop_front() {
+            *priority_streak = 0;
+            return Some(message);
+        }
+        *priority_streak = 0;
+        None
     }
 
     /// Propagate a message immediately (synchronous eager-push path).
@@ -179,52 +203,65 @@ impl GossipProtocol {
             .map(|(id, _)| id)
             .collect();
         let attempted = eager.len();
-        let mut delivered = 0;
-        for peer_id in &eager {
-            if !self.message_protocol.has_session(peer_id) {
-                warn!(peer = %peer_id, "Gossip: no session, skipping");
-                continue;
-            }
-            let addr = match self.peer_manager.get_peer_addr(peer_id) {
-                Some(a) => a,
-                None => continue,
-            };
-            // Preserve the application message type so receivers can dispatch it.
-            let payload = plaintext.as_deref().unwrap_or(&msg.payload);
-            let gossip_msg =
-                match self
-                    .message_protocol
-                    .seal_message(peer_id, msg.message_type.clone(), payload)
+        let payload = plaintext.as_deref().unwrap_or(&msg.payload);
+        let delivered = futures::future::join_all(eager.into_iter().map(|peer_id| {
+            let message_type = msg.message_type.clone();
+            let payload = payload.to_vec();
+            let message_protocol = Arc::clone(&self.message_protocol);
+            let peer_manager = Arc::clone(&self.peer_manager);
+            async move {
+                if !message_protocol.has_session(&peer_id) {
+                    warn!(peer = %peer_id, "Gossip: no session, skipping");
+                    return false;
+                }
+                let Some(addr) = peer_manager.get_peer_addr(&peer_id) else {
+                    return false;
+                };
+                let seal_peer_id = peer_id.clone();
+                let seal_protocol = Arc::clone(&message_protocol);
+                let gossip_msg = match tokio::task::spawn_blocking(move || {
+                    seal_protocol.seal_message(&seal_peer_id, message_type, &payload)
+                })
+                .await
                 {
-                    Ok(m) => m,
-                    Err(e) => {
-                        warn!(peer = %peer_id, error = %e, "Gossip: seal failed, skipping");
-                        continue;
+                    Ok(Ok(message)) => message,
+                    Ok(Err(error)) => {
+                        warn!(peer = %peer_id, error = %error, "Gossip: seal failed, skipping");
+                        return false;
+                    }
+                    Err(error) => {
+                        warn!(peer = %peer_id, error = %error, "Gossip: seal task failed");
+                        return false;
                     }
                 };
-            if let Err(e) = self.message_protocol.send_message(addr, &gossip_msg).await {
-                warn!(peer = %peer_id, error = %e, "Gossip: send failed");
-                self.peer_manager.record_failure(peer_id);
-            } else {
-                delivered += 1;
-                self.peer_manager.record_success(peer_id);
-                debug!(peer = %peer_id, "Gossip: eagerly pushed message");
+                if let Err(error) = message_protocol.send_message(addr, &gossip_msg).await {
+                    warn!(peer = %peer_id, error = %error, "Gossip: send failed");
+                    message_protocol.invalidate_session(&peer_id);
+                    peer_manager.record_failure(&peer_id);
+                    false
+                } else {
+                    peer_manager.record_success(&peer_id);
+                    debug!(peer = %peer_id, "Gossip: eagerly pushed message");
+                    true
+                }
             }
-        }
+        }))
+        .await
+        .into_iter()
+        .filter(|delivered| *delivered)
+        .count();
         info!(attempted, delivered, "Gossip: message delivery complete");
     }
 
     /// Background loop: drain the pending queue and spread each message.
     pub async fn run(self: Arc<Self>) {
         let mut ticker = interval(GOSSIP_TICK);
+        let mut priority_streak = 0;
         loop {
-            ticker.tick().await;
-            let batch: Vec<PendingMessage> = {
-                let mut pending = self.pending.lock();
-                std::mem::take(&mut *pending)
-            };
-            for (msg, exclude, plaintext) in batch {
+            if let Some((msg, exclude, plaintext)) = self.pop_next_pending(&mut priority_streak) {
                 self.spread_queued(msg, plaintext, exclude.as_ref()).await;
+            } else {
+                ticker.tick().await;
             }
         }
     }
@@ -278,6 +315,25 @@ mod tests {
         g.enqueue(make_msg(), None);
         let pending_count = g.pending.lock().len();
         assert_eq!(pending_count, 2);
+    }
+
+    #[test]
+    fn priority_messages_bypass_transaction_backlog_and_yield_fairly() {
+        let g = make_gossip();
+        g.enqueue(make_msg(), None);
+        for _ in 0..=MAX_PRIORITY_BURST {
+            let mut message = make_msg();
+            message.message_type = MessageType::Custom("PBFT".into());
+            g.enqueue_priority(message, None);
+        }
+
+        let mut priority_streak = 0;
+        for _ in 0..MAX_PRIORITY_BURST {
+            let message = g.pop_next_pending(&mut priority_streak).unwrap();
+            assert!(matches!(message.0.message_type, MessageType::Custom(_)));
+        }
+        let regular = g.pop_next_pending(&mut priority_streak).unwrap();
+        assert!(matches!(regular.0.message_type, MessageType::Transaction));
     }
 
     #[tokio::test]

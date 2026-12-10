@@ -20,6 +20,7 @@
 //! }
 //! ```
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -224,24 +225,26 @@ impl P2PNode {
             let peer_manager = peer_manager.clone();
             let dht = peer_manager.dht();
             Some(tokio::spawn(async move {
+                let mut connected_seeds = HashMap::with_capacity(seeds.len());
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 loop {
                     for seed in &seeds {
-                        let connected = peer_manager
-                            .all_peers()
-                            .iter()
-                            .any(|peer| peer.addr == seed.addr && protocol.has_session(&peer.id));
+                        let connected = connected_seeds
+                            .get(&seed.addr)
+                            .is_some_and(|peer_id| protocol.has_session(peer_id));
                         if connected {
                             continue;
                         }
                         match protocol.establish_outbound(seed.addr).await {
                             Ok(peer) => {
+                                connected_seeds.insert(seed.addr, peer.clone());
                                 if let Some(peer_info) = peer_manager.get_peer(&peer) {
                                     dht.bootstrap(std::slice::from_ref(&peer_info)).await;
                                 }
                                 info!(addr = %seed.addr, peer = %peer, "Connected to bootstrap peer");
                             }
                             Err(error) => {
+                                connected_seeds.remove(&seed.addr);
                                 warn!(addr = %seed.addr, %error, "Bootstrap peer connection failed; will retry")
                             }
                         }
@@ -265,6 +268,15 @@ impl P2PNode {
 
     /// Broadcast a message to all connected healthy peers via the gossip protocol.
     pub fn broadcast(&self, message_type: MessageType, payload: Vec<u8>) {
+        self.broadcast_with_priority(message_type, payload, false);
+    }
+
+    /// Broadcast consensus/control traffic ahead of regular gossip messages.
+    pub fn broadcast_priority(&self, message_type: MessageType, payload: Vec<u8>) {
+        self.broadcast_with_priority(message_type, payload, true);
+    }
+
+    fn broadcast_with_priority(&self, message_type: MessageType, payload: Vec<u8>, priority: bool) {
         let mut nonce = [0u8; 16];
         rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut nonce);
         let msg = SecureMessage {
@@ -277,7 +289,11 @@ impl P2PNode {
             nonce,
             timestamp: crate::types::unix_now(),
         };
-        self.gossip.enqueue(msg, None);
+        if priority {
+            self.gossip.enqueue_priority(msg, None);
+        } else {
+            self.gossip.enqueue(msg, None);
+        }
     }
 
     /// Send an authenticated message directly to one connected peer.

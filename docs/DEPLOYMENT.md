@@ -90,7 +90,10 @@ each node before first startup:
 ```bash
 export BLEEP_VALIDATOR_REGISTRY_SNAPSHOT="$HOME/.bleep/private/registry.json"
 export BLEEP_VALIDATOR_REGISTRY_SHA256="<trusted-64-hex-character-digest>"
-export BLEEP_STATE_DIR="$HOME/.bleep/private/node-state"
+export BLEEP_NETWORK_MODE=test
+export BLEEP_SINGLE_NODE_DEV_MODE=false
+export BLEEP_STATE_DIR="$HOME/.bleep/private/validator-1"
+export BLEEP_DATA_DIR="$HOME/.bleep/private/p2p-identity-1"
 export BLEEP_JWT_SECRET="<unique-base64-encoded-random-secret>"
 export BLEEP_P2P_LISTEN_ADDR="0.0.0.0:7700"
 export BLEEP_RPC_LISTEN_ADDR="127.0.0.1:8545"
@@ -98,12 +101,18 @@ export BLEEP_P2P_SEEDS="<seed-ip>:7700"
 ./target/release/bleep
 ```
 
-Replace the example state directory, seed, and ports per node. The local
-registry generator is for private testing only; it is not public validator
-admission or a public genesis ceremony. For key registration and launcher
-details, see [`VALIDATOR_GUIDE.md`](VALIDATOR_GUIDE.md). Keep validator
-secrets and state directories private, and never distribute them with the
-registry snapshot.
+Set `BLEEP_STATE_DIR` to the same validator directory passed to the key
+generator (for example, `validator-1` above). The node loads its registered
+signing identity from that directory's `keys/` subdirectory; pointing it at a
+fresh state directory makes it generate an unregistered identity. Replace the
+validator directory, P2P data directory, seed, and ports for each node. For a
+local multi-node network in `dev`, `development`, or `test` mode, seed peers
+disable the single-node default; `BLEEP_SINGLE_NODE_DEV_MODE=false` is shown
+explicitly to make the intended mode clear. The local registry generator is
+for private testing only; it is not public validator admission or a public
+genesis ceremony. For key registration and launcher details, see
+[`VALIDATOR_GUIDE.md`](VALIDATOR_GUIDE.md). Keep validator secrets and state
+directories private, and never distribute them with the registry snapshot.
 
 ### Node clock gate
 

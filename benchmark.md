@@ -65,10 +65,78 @@ load indicator, not a bottleneck diagnosis. For a Linux node, set
 record a `perf` profile during the sweep; the script writes a `perf report`
 text summary for identifying the limiting subsystem.
 
-No new parallel sweep has been measured yet: the current workspace has no RPC
-node listening on `127.0.0.1:8545`, and the available funded sender/admin keys
-belong to the disposable local test network. Do not interpret the historical
-sequential figures below as a knee or as a profiled capacity result.
+The historical measurements below are not current capacity results. The
+current local multi-validator run and its limitations are recorded next.
+
+## Earlier Local Three-Validator Stress Run (2026-12-10)
+
+Three release-built validators ran on loopback with separate chain state,
+separate P2P identities, a shared pinned three-validator registry, and 500
+funded senders. This was an isolated local test, not a public testnet. All
+validators initially reported two healthy peers and matching chain tips.
+
+### No-restart baseline
+
+The load generator offered 25 TPS for 40 seconds (1,000 transactions) to
+validator 1. All 1,000 submissions received acceptance responses with no RPC
+rejections or transport errors. Within the configured 180-second settlement
+window, 225 were found in canonical blocks: 1.02 observed TPS, 183,776 ms p50
+and 213,145 ms p99 inclusion latency. At the subsequent health snapshot, all
+three validators had the same canonical tip at height 34; their telemetry
+reported 249 processed transactions and 751 pending transactions. The nodes
+continued processing after the load-generator settlement window, so the
+225-inclusion measurement is not a claim that the remaining transactions were
+lost.
+
+### Validator restart during load
+
+A second 1,000-transaction run offered 50 TPS for 20 seconds while validator 3
+was stopped for eight seconds and restarted from its persisted state. All
+1,000 submissions were accepted, but only 24 were found in canonical blocks
+within the 180-second settlement window (0.12 observed TPS). At the end of the
+run, validators were observed at different heights (15 and 14). This run did
+**not** recover to a common tip and is a release-blocking recovery failure.
+
+These are single-host measurements on a four-core environment, so throughput
+is not representative of a distributed multi-host deployment. The later
+four-validator retest below improves restart recovery, but still does not
+finalize all 1,000 transactions within the tested window. Three validators
+also provide no crash-fault tolerance under a 2/3+1 quorum.
+
+## Four-Validator Throughput and Restart Retest (2026-12-10)
+
+Four release-built validators ran on loopback with separate state and P2P
+identities and a pinned validator registry. The load generator offered 25 TPS
+for 40 seconds to one validator (1,000 transactions); one other validator was
+stopped for eight seconds during load and restarted from persisted state.
+
+The retained gossip changes prioritized PBFT/control traffic ahead of
+transaction backlog, concurrently sealed and sent to peers, and offloaded
+post-quantum signing from async runtime workers. The restarted validator
+requested and applied the two missing finalized blocks (heights 29 and 30).
+All four validators then converged at height 67 with the same tip.
+
+| Result | Measurement |
+|---|---:|
+| Transactions accepted | 1,000 / 1,000 |
+| RPC rejections / transport errors | 0 / 0 |
+| Transactions included within settlement | 570 / 1,000 |
+| Observed throughput | 2.59 TPS |
+| p50 / p99 inclusion latency | 80,894 / 196,671 ms |
+| Validator restart | 8 seconds; catch-up completed |
+| Final validator convergence | 4 / 4 at the same tip, height 67 |
+
+This improves on the preceding four-validator run (477 included, 2.17 TPS),
+and demonstrates recovery from the tested short outage. It does **not** meet
+the 1,000-transaction completion target or establish sustained-load stability.
+BLEEP remains **not ready for an external testnet**.
+
+A subsequent experiment allowed up to four gossip messages to be delivered
+concurrently. It regressed to 314 included transactions (1.41 TPS) and height
+37, so that message-level concurrency limit was removed. The retained path
+serializes queued messages while still fanning each message out concurrently
+to its peers. That rejected experiment is not a capacity result for the
+retained implementation.
 
 ## Three-Node Mesh and 1,000-Transaction Run
 
