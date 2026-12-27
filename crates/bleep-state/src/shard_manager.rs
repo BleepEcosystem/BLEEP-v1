@@ -438,9 +438,11 @@ impl BLEEPShardingModule {
         updated_state
             .update_state(std::slice::from_ref(&transfer))
             .map_err(|error: StateUpdateError| {
+                // The shard id is derived from the sender's address, so it stays out of
+                // the log line: the transaction id already identifies the rejection.
                 error!(
-                    "Shard {} rejected transaction {}: {error}",
-                    home_shard_id, transaction.id
+                    "Transaction {} rejected by shard state: {error}",
+                    transaction.id
                 );
                 BLEEPError::Other(format!("shard state update rejected: {error}"))
             })?;
