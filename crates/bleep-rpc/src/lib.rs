@@ -1399,12 +1399,16 @@ pub fn shard_routes(
 /// its own in front.
 pub fn rpc_routes_with_state(
     rpc: RpcState,
-) -> warp::filters::BoxedFilter<(Box<dyn warp::Reply + Send>,)> {
-    let core = rpc_core_routes(rpc)
-        .map(|reply| Box::new(reply) as Box<dyn warp::Reply + Send>)
-        .boxed();
+) -> warp::filters::BoxedFilter<(warp::reply::Response,)> {
+    // Replies are turned into `Response` before boxing so the boxed element is a
+    // concrete, `Send` type. Boxing a `Box<dyn Reply + Send>` instead makes rustc
+    // give up on the future's `Send` bound where the server is spawned.
+    let core = rpc_core_routes(rpc).map(warp::Reply::into_response).boxed();
 
     match rpc_cors_policy_from_env() {
+        // No layer at all: without one, warp sets no `Access-Control-Allow-*`
+        // headers, so a browser refuses the cross-origin call. (A `Cors` with no
+        // origins configured is *not* this: warp treats "unset" as "any").
         CorsPolicy::Disabled => core,
         CorsPolicy::AnyOrigin => core
             .with(
@@ -1415,7 +1419,7 @@ pub fn rpc_routes_with_state(
                     .allow_any_origin()
                     .build(),
             )
-            .map(|reply| Box::new(reply) as Box<dyn warp::Reply + Send>)
+            .map(warp::Reply::into_response)
             .boxed(),
         CorsPolicy::Origins(origins) => core
             .with(
@@ -1426,7 +1430,7 @@ pub fn rpc_routes_with_state(
                     .allow_origins(origins.iter().map(String::as_str))
                     .build(),
             )
-            .map(|reply| Box::new(reply) as Box<dyn warp::Reply + Send>)
+            .map(warp::Reply::into_response)
             .boxed(),
     }
 }
@@ -1510,9 +1514,8 @@ fn parse_cors_policy(raw: &str) -> CorsPolicy {
         // in configuration must never be able to take the node down.
         let has_scheme = origin.starts_with("http://") || origin.starts_with("https://");
         let has_host = origin
-            .splitn(2, "://")
-            .nth(1)
-            .map(|rest| !rest.trim_matches('/').is_empty())
+            .split_once("://")
+            .map(|(_, rest)| !rest.trim_matches('/').is_empty())
             .unwrap_or(false);
         if !has_scheme || !has_host {
             log::error!(

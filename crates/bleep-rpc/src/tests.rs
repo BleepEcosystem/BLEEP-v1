@@ -557,7 +557,8 @@ async fn accepted_rpc_transaction_is_gossiped_to_connected_peer() {
     );
     let chain_id = bleep_crypto::DEFAULT_CHAIN_ID;
     let receiver = "BLEEP1gossip-recipient";
-    let amount = 5;
+    // The signed payload takes u64; the gossiped ZKTransaction carries u128.
+    let amount: u64 = 5;
     let fee = bleep_core::transaction::MIN_TRANSACTION_FEE;
     let timestamp = now_secs().saturating_sub(20);
     let nonce = 0;
@@ -653,7 +654,7 @@ async fn accepted_rpc_transaction_is_gossiped_to_connected_peer() {
     assert!(payload.len() < serde_json::to_vec(&received).unwrap().len());
     assert_eq!(received.sender, sender);
     assert_eq!(received.receiver, receiver);
-    assert_eq!(received.amount, amount);
+    assert_eq!(received.amount, u128::from(amount));
     assert_eq!(received.nonce, nonce);
 
     first_handle.shutdown().await;
