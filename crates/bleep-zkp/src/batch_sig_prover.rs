@@ -151,9 +151,10 @@ impl ParallelBatchSigProver {
     /// * `raw_signatures`      — ordered slice of raw SPHINCS+ signature bytes,
     ///   each leaf of the signature commitment. The AIR does not verify these
     ///   signatures or constrain how the commitment root was derived.
+    ///
     /// The `sk_seed_hash` public input is derived from `pub_inputs.validator_pk_hash`
-    /// via [`signer_key_commitment`], so verifiers can check it.
-    ///   The AIR does not prove knowledge of this seed or bind it to a key.
+    /// via [`signer_key_commitment`], so verifiers can check it. The AIR does not
+    /// prove knowledge of this seed or bind it to a key.
     pub fn prove_block(
         &self,
         mut pub_inputs: ExtendedBlockPublicInputs,

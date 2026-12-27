@@ -382,7 +382,9 @@ impl BLEEPShardingModule {
             .get(&home_shard_id)
             .ok_or(BLEEPError::InvalidShard)?
             .get_balance(&transaction.from);
-        if transaction.amount == 0 || sender_balance < transaction.amount {
+        // The wire transaction carries a u64 amount; shard balances are u128.
+        let amount = u128::from(transaction.amount);
+        if transaction.amount == 0 || sender_balance < amount {
             return Err(BLEEPError::Other(format!(
                 "transaction {} has zero amount or insufficient sender balance",
                 transaction.id
@@ -394,7 +396,7 @@ impl BLEEPShardingModule {
                 .and_then(|state| state.balances.get(&transaction.to))
                 .copied()
                 .unwrap_or_default()
-                .checked_add(transaction.amount)
+                .checked_add(amount)
                 .ok_or_else(|| {
                     BLEEPError::Other(format!(
                         "transaction {} would overflow receiver balance",
