@@ -19,8 +19,8 @@ Copyright © 2026 Muhammad Attahir.
 bleep-state
 ├── state_manager              — Primary interface for all state reads and writes
 ├── state_merkle               — 256-level Sparse Merkle Trie (SHA3-256); fixed 8,192-byte proofs
-├── state_storage              — RocksDB read/write layer (sync=true on all critical column families)
-├── transaction                — State-layer transaction wrapper
+├── state_storage              — Per-shard account projection (u128 micro-BLEEP, typed errors)
+├── ai                         — Deterministic state-anomaly detector (no model, no randomness)
 │
 ├── Sharding (10 shards)
 │   ├── shard_manager          — ShardManager: shard CRUD and routing
@@ -90,6 +90,51 @@ let proof   = manager.merkle_proof(&address)?;   // 8,192 bytes
 // Write — via StateDiff from bleep-vm (never direct writes)
 manager.apply(state_diff)?;   // atomic WriteBatch, sync=true
 ```
+
+---
+
+## Shard State Projection (`state_storage.rs`)
+
+The shard path is a **projection** of one shard's accounts, not the full
+`StateManager` above. It exists so a shard can be evaluated in isolation while a
+2PC prepare is in flight, and it has deliberately narrow, panic-free semantics:
+
+```rust
+pub struct ShardTransfer {
+    pub from: String,
+    pub to: String,
+    pub amount: u128,   // micro-BLEEP
+    pub fee: u128,      // burned, never credited
+}
+
+pub enum StateUpdateError {
+    InsufficientBalance,
+    AmountOverflow,
+    BalanceOverflow,
+    Anomaly(StateAnomaly),
+}
+```
+
+- Balances are `u128` micro-BLEEP (8 decimals, matching `tokenomics.decimals`),
+  so no shard accounting runs in a narrower unit than the ledger.
+- `update_state` stages a clone of the shard state, sorts the touched accounts
+  and only then swaps it in. A rejected transfer therefore leaves the shard
+  exactly as it was — no partial credit, no half-applied fee.
+- Every failure mode is a typed error; nothing here panics on adversarial input.
+  Arithmetic overflow is checked on both the sender and the receiver side.
+- The state root is `state_merkle::calculate_merkle_root` over the sorted
+  account keys, so the same accounts always produce the same root regardless of
+  insertion order.
+
+`shard_manager` commits through this projection and serialises snapshots with
+the `BLEEPSH1` magic. **Snapshot version 2** is current; version 1 snapshots are
+rejected instead of being misread, so a downgrade cannot silently reinterpret
+balances.
+
+`ai::anomaly_detector::detect_state_anomalies` is a deterministic detector (no
+model, no randomness): it reports balances above the 200,000,000 BLEEP supply
+cap, accounts whose key and stored shard disagree, and a root whose total does
+not match the account sum. Same input, same output, every node.
 
 ---
 

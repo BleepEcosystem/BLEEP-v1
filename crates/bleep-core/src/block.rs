@@ -50,6 +50,12 @@ pub const VALIDATOR_SIG_LEN: usize = SPHINCS_PK_LEN + SPHINCS_SIG_LEN;
 /// Current non-genesis block protocol version. Version 5 requires a verifiable
 /// VRF proof envelope; version 6 activates fee-bearing V2 transactions.
 pub const CURRENT_PROTOCOL_VERSION: u32 = 6;
+
+/// First protocol version whose proofs bind `sk_seed_hash` to the signer key.
+///
+/// Protocol 5 and earlier committed to secret key material, which no verifier
+/// could check; those blocks remain acceptable so historical chains still load.
+pub const SK_SEED_BINDING_PROTOCOL_VERSION: u32 = 6;
 pub const FEE_TRANSACTION_PROTOCOL_VERSION: u32 = 6;
 /// Genesis uses a separately pinned version; its chain ID is now committed in
 /// the canonical header hash as part of the network-specific genesis anchor.
@@ -80,6 +86,27 @@ fn legacy_transaction_version() -> u16 {
 }
 
 impl Transaction {
+    /// Committed block-body view of a ledger transaction.
+    ///
+    /// The ledger carries `u128` money (`ZKTransaction`), the block body carries
+    /// `u64`, and this conversion is **checked**: an amount or fee that does not
+    /// fit returns `None` instead of being truncated into consensus history.
+    /// Admission already rejects such transactions (`MAX_TRANSACTION_AMOUNT`), so
+    /// this is the defence-in-depth boundary at which the width actually narrows.
+    pub fn from_ledger(transaction: &crate::transaction::ZKTransaction) -> Option<Self> {
+        Some(Transaction {
+            version: transaction.version,
+            chain_id: transaction.chain_id.clone(),
+            sender: transaction.sender.clone(),
+            receiver: transaction.receiver.clone(),
+            amount: u64::try_from(transaction.amount).ok()?,
+            fee: u64::try_from(transaction.fee).ok()?,
+            timestamp: transaction.timestamp,
+            nonce: transaction.nonce,
+            signature: transaction.signature.clone(),
+        })
+    }
+
     /// Compute the canonical transaction hash used for compact-block propagation.
     pub fn tx_hash(&self) -> [u8; 32] {
         if self.version == 2 && self.fee > 0 {
@@ -729,6 +756,21 @@ impl Block {
             log::error!("Extended STARK: validator public key hash mismatch");
             return false;
         }
+        // `sk_seed_hash` is an advisory commitment derived from the signer's
+        // public key hash, so it is checkable. Proofs produced from protocol
+        // version 6 onwards must carry exactly that commitment; a value derived
+        // from secret key material (protocol 5 and earlier) cannot be verified
+        // and is only tolerated for historical blocks.
+        if self.protocol_version >= SK_SEED_BINDING_PROTOCOL_VERSION {
+            let expected_signer_commitment =
+                bleep_zkp::batch_sig_prover::signer_key_commitment(&expected_validator_pk_hash);
+            if pub_inputs.sk_seed_hash != expected_signer_commitment {
+                log::error!(
+                    "Extended STARK: signer key commitment mismatch (proof is not bound to the block signer)"
+                );
+                return false;
+            }
+        }
         if pub_inputs.sig_commitment_root != self.sig_commitment_root {
             log::error!("Extended STARK: sig_commitment_root mismatch");
             return false;
@@ -872,6 +914,16 @@ impl Block {
 
     // ── Merkle root ───────────────────────────────────────────────────────────
 
+    /// Root of the transaction Merkle tree, hex encoded; `""` when empty.
+    ///
+    /// Odd levels are padded by repeating the last node (the Bitcoin rule), which
+    /// means `[a, b, c]` and `[a, b, c, c]` share a root: the root alone does not
+    /// commit to the transaction count. Validation therefore rejects duplicate
+    /// transaction hashes in a block
+    /// (`BlockValidator::has_duplicate_transaction_hashes`) and the extended
+    /// STARK binds `tx_count` as a separate public input. Changing the padding
+    /// scheme would change every historical block hash, so it is deliberately
+    /// left as-is and guarded at validation time.
     pub fn calculate_merkle_root(transactions: &[Transaction]) -> String {
         if transactions.is_empty() {
             return String::new();

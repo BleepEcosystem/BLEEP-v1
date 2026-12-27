@@ -1,37 +1,109 @@
 {
 	"version": "2.0.0",
+	// Every task shells out to the Makefile, so VS Code and CI cannot drift.
+	// `cargo` must be on PATH; if you use a rustup shim that VS Code does not
+	// see in an integrated terminal, set it in .vscode/settings.json instead of
+	// prefixing every command here.
 	"tasks": [
 		{
-			"label": "cargo-zkp-test",
+			"label": "gates: stub verifiers, orphans, docs",
 			"type": "shell",
-			"command": "cargo test -p bleep-zkp --lib --quiet",
+			"command": "make gates",
 			"isBackground": false,
 			"problemMatcher": [],
-			"group": "test"
+			"group": "test",
+			"presentation": { "reveal": "always", "panel": "shared" }
 		},
 		{
-			"label": "cargo-zkp-test-rustup",
+			"label": "check: cargo check workspace (all targets)",
 			"type": "shell",
-			"command": "export PATH=\"$HOME/.cargo/bin:$PATH\" && cargo test -p bleep-zkp --lib --quiet",
+			"command": "cargo check --locked --workspace --all-targets --all-features",
 			"isBackground": false,
-			"problemMatcher": [],
-			"group": "test"
+			"problemMatcher": ["$rustc"],
+			"group": { "kind": "build", "isDefault": true },
+			"presentation": { "reveal": "always", "panel": "shared" }
 		},
 		{
-			"label": "bleep-zkp-fmt-check",
+			"label": "check: one crate",
 			"type": "shell",
-			"command": "export PATH=\"$HOME/.cargo/bin:$PATH\" && cargo fmt --all -- --check",
+			"command": "cargo check --locked -p ${input:crate} --all-targets --all-features",
 			"isBackground": false,
-			"problemMatcher": [],
-			"group": "test"
+			"problemMatcher": ["$rustc"],
+			"group": "build",
+			"presentation": { "reveal": "always", "panel": "shared" }
 		},
 		{
-			"label": "bleep-zkp-crate-tests",
+			"label": "test: one crate",
 			"type": "shell",
-			"command": "export PATH=\"$HOME/.cargo/bin:$PATH\" && cargo test -p bleep-zkp --quiet",
+			"command": "RUST_MIN_STACK=${env:RUST_MIN_STACK:67108864} cargo test --locked -p ${input:crate} --all-features",
+			"isBackground": false,
+			"problemMatcher": ["$rustc"],
+			"group": { "kind": "test", "isDefault": true },
+			"presentation": { "reveal": "always", "panel": "shared" }
+		},
+		{
+			"label": "test: workspace",
+			"type": "shell",
+			"command": "make test",
+			"isBackground": false,
+			"problemMatcher": ["$rustc"],
+			"group": "test",
+			"presentation": { "reveal": "always", "panel": "shared" }
+		},
+		{
+			"label": "lint: clippy (workspace, -D warnings)",
+			"type": "shell",
+			"command": "make clippy",
+			"isBackground": false,
+			"problemMatcher": ["$rustc"],
+			"group": "test",
+			"presentation": { "reveal": "always", "panel": "shared" }
+		},
+		{
+			"label": "fmt: check",
+			"type": "shell",
+			"command": "make fmt",
 			"isBackground": false,
 			"problemMatcher": [],
-			"group": "test"
+			"group": "test",
+			"presentation": { "reveal": "always", "panel": "shared" }
+		},
+		{
+			"label": "fmt: apply",
+			"type": "shell",
+			"command": "make fmt-fix",
+			"isBackground": false,
+			"problemMatcher": [],
+			"presentation": { "reveal": "always", "panel": "shared" }
+		},
+		{
+			"label": "what CI runs (fmt + clippy + gates + test)",
+			"type": "shell",
+			"command": "make ci",
+			"isBackground": false,
+			"problemMatcher": ["$rustc"],
+			"presentation": { "reveal": "always", "panel": "shared" }
+		}
+	],
+	"inputs": [
+		{
+			"id": "crate",
+			"type": "pickString",
+			"description": "Crate to scope the task to",
+			"options": [
+				"bleep-core",
+				"bleep-state",
+				"bleep-consensus",
+				"bleep-rpc",
+				"bleep-p2p",
+				"bleep-zkp",
+				"bleep-governance",
+				"bleep-auth",
+				"bleep-economics",
+				"bleep-wallet-core",
+				"bleep-cli"
+			],
+			"default": "bleep-zkp"
 		}
 	]
 }

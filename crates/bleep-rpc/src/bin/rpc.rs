@@ -237,14 +237,34 @@ async fn main() {
         )
         .init();
 
-    let port: u16 = std::env::var("BLEEP_RPC_PORT")
-        .ok()
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(8545);
+    // Same exposure policy as the node: loopback by default, a public bind only
+    // with BLEEP_RPC_ALLOW_PUBLIC_BIND=1. `BLEEP_RPC_PORT` is kept for the old
+    // invocations; `BLEEP_RPC_LISTEN_ADDR` wins when both are set.
+    let listen_addr: std::net::SocketAddr = match std::env::var("BLEEP_RPC_LISTEN_ADDR") {
+        Ok(raw) => match raw.parse() {
+            Ok(addr) => addr,
+            Err(error) => {
+                eprintln!("Invalid BLEEP_RPC_LISTEN_ADDR='{raw}': {error}");
+                std::process::exit(2);
+            }
+        },
+        Err(_) => {
+            let port: u16 = std::env::var("BLEEP_RPC_PORT")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(8545);
+            std::net::SocketAddr::from(([127, 0, 0, 1], port))
+        }
+    };
+
+    if let Err(policy_error) = bleep_rpc::enforce_rpc_bind_policy(listen_addr) {
+        eprintln!("{policy_error}");
+        std::process::exit(2);
+    }
 
     let state = RpcState::new();
     let routes = build_routes(state);
 
-    info!("BLEEP RPC listening on 0.0.0.0:{}", port);
-    warp::serve(routes).run(([0, 0, 0, 0], port)).await;
+    info!("BLEEP RPC listening on {listen_addr}");
+    warp::serve(routes).run(listen_addr).await;
 }

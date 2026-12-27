@@ -233,10 +233,25 @@ impl AIReputation {
 
         // Decay formula: score *= (decay_rate / 100) ^ epochs_elapsed
         // Example: decay_rate=95 means 5% decay per epoch
-        let decay_multiplier = (decay_rate as f64) / 100.0;
-        let new_score = (self.score as f64) * decay_multiplier.powi(epochs_elapsed as i32);
-
-        self.score = new_score.max(0.0) as i64;
+        //
+        // Integer arithmetic only: `f64::powi` is not guaranteed to round
+        // identically on every target, and a reputation score that differs by one
+        // across validators is a governance divergence. `decay_rate` is clamped to
+        // 100 so a misconfiguration cannot *grow* a score.
+        let rate = decay_rate.min(100) as i128;
+        let mut score = i128::from(self.score.max(0));
+        // `rate == 100` is "no decay": skip the loop entirely rather than burn
+        // `epochs_elapsed` iterations on a no-op (that count is caller-supplied).
+        if rate < 100 {
+            for _ in 0..epochs_elapsed {
+                if score == 0 {
+                    break;
+                }
+                score = score * rate / 100;
+            }
+        }
+        self.score = score as i64;
+        self.last_updated_epoch = self.last_updated_epoch.max(current_epoch);
     }
 }
 
@@ -432,6 +447,37 @@ mod tests {
         // Score should be reduced but not eliminated
         assert!(rep.score < 1000);
         assert!(rep.score > 0);
+    }
+
+    #[test]
+    fn reputation_decay_is_exact_and_idempotent_within_an_epoch() {
+        let mut rep = AIReputation::new("model-1".to_string());
+        rep.score = 1_000;
+        rep.last_updated_epoch = 10;
+
+        rep.apply_decay(11, 95);
+        assert_eq!(rep.score, 950, "one epoch at 95% leaves 95% of the score");
+
+        // Calling again inside the same epoch must not decay twice.
+        rep.apply_decay(11, 95);
+        assert_eq!(rep.score, 950);
+
+        rep.apply_decay(12, 95);
+        assert_eq!(rep.score, 902, "integer decay truncates toward zero");
+
+        // A rate above 100% cannot inflate a score.
+        let mut inflated = AIReputation::new("model-2".to_string());
+        inflated.score = 500;
+        inflated.last_updated_epoch = 0;
+        inflated.apply_decay(1, 250);
+        assert_eq!(inflated.score, 500);
+
+        // A zero rate zeroes the score rather than panicking or wrapping.
+        let mut zeroed = AIReputation::new("model-3".to_string());
+        zeroed.score = 500;
+        zeroed.last_updated_epoch = 0;
+        zeroed.apply_decay(1, 0);
+        assert_eq!(zeroed.score, 0);
     }
 
     #[test]

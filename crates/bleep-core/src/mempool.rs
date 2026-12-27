@@ -1,7 +1,8 @@
 use crate::block::{SPHINCS_PK_LEN, SPHINCS_SIG_LEN};
 use crate::transaction::{
-    compact_transaction_size, configured_pool_limits, pending_admission_allowed, transaction_size,
-    ZKTransaction, MAX_POOL_BYTES, MAX_TRANSACTION_BYTES, MIN_TRANSACTION_FEE,
+    compact_transaction_size, configured_pool_limits, out_of_range_transaction_hash,
+    pending_admission_allowed, transaction_size, ZKTransaction, MAX_POOL_BYTES,
+    MAX_TRANSACTION_BYTES, MIN_TRANSACTION_FEE,
 };
 use bleep_state::state_manager::StateManager;
 use parking_lot::Mutex as StateMutex;
@@ -91,7 +92,18 @@ impl Mempool {
             log::error!("Transaction validation failed: zero amount");
             return false;
         }
-        if transaction.version != 2 || transaction.fee < MIN_TRANSACTION_FEE {
+        // Money that does not fit the signed payload can never be authorized, so
+        // reject it here rather than letting it reach a truncating cast.
+        let (Ok(amount), Ok(fee)) = (transaction.payload_amount(), transaction.payload_fee())
+        else {
+            log::error!(
+                "Transaction validation failed: amount {} or fee {} exceeds the signed-payload maximum",
+                transaction.amount,
+                transaction.fee
+            );
+            return false;
+        };
+        if transaction.version != 2 || transaction.fee < u128::from(MIN_TRANSACTION_FEE) {
             log::warn!("Transaction validation failed: non-fee-bearing transaction version");
             return false;
         }
@@ -145,8 +157,8 @@ impl Mempool {
             &transaction.chain_id,
             &transaction.sender,
             &transaction.receiver,
-            transaction.amount,
-            transaction.fee,
+            amount,
+            fee,
             transaction.timestamp,
             transaction.nonce,
         );
@@ -237,14 +249,23 @@ impl Mempool {
 
 impl ZKTransaction {
     /// Generates the canonical transaction ID used by blocks and receipts.
+    ///
+    /// The ID is the signed payload, so it is stable for every transaction the
+    /// network can carry: widening the ledger fields to `u128` did not change it.
+    /// A transaction whose money does not fit the payload is not authorizable and
+    /// gets a domain-separated id instead of a truncated one, so two such
+    /// transactions can never collide.
     pub fn get_hash(&self) -> String {
-        let payload = if self.version == 2 && self.fee > 0 {
+        let (Ok(amount), Ok(fee)) = (self.payload_amount(), self.payload_fee()) else {
+            return out_of_range_transaction_hash(self.amount, self.fee);
+        };
+        let payload = if self.version == 2 && fee > 0 {
             bleep_crypto::tx_signer::tx_payload_v2(
                 &self.chain_id,
                 &self.sender,
                 &self.receiver,
-                self.amount,
-                self.fee,
+                amount,
+                fee,
                 self.timestamp,
                 self.nonce,
             )
@@ -253,7 +274,7 @@ impl ZKTransaction {
                 &self.chain_id,
                 &self.sender,
                 &self.receiver,
-                self.amount,
+                amount,
                 self.timestamp,
                 self.nonce,
             )
@@ -296,14 +317,20 @@ mod tests {
             .expect("fund test sender");
     }
 
-    fn signed_transaction(receiver: &str, amount: u64, nonce: u64) -> ZKTransaction {
+    fn signed_transaction(receiver: &str, amount: u128, nonce: u64) -> ZKTransaction {
         let (public_key, secret_key) = generate_tx_keypair();
         let sender = bleep_crypto::derive_account_address(&public_key);
         let chain_id = bleep_crypto::DEFAULT_CHAIN_ID.to_string();
         let timestamp = chrono::Utc::now().timestamp().max(0) as u64;
-        let fee = MIN_TRANSACTION_FEE;
+        let fee = u128::from(MIN_TRANSACTION_FEE);
         let payload = bleep_crypto::tx_signer::tx_payload_v2(
-            &chain_id, &sender, receiver, amount, fee, timestamp, nonce,
+            &chain_id,
+            &sender,
+            receiver,
+            u64::try_from(amount).expect("test amount fits the signed payload"),
+            u64::try_from(fee).expect("test fee fits the signed payload"),
+            timestamp,
+            nonce,
         );
         let signature = sign_tx_payload(&payload, &secret_key).expect("sign transaction");
         let mut signed_bytes = public_key;
@@ -329,8 +356,8 @@ mod tests {
             chain_id: transaction.chain_id.clone(),
             sender: transaction.sender.clone(),
             receiver: transaction.receiver.clone(),
-            amount: transaction.amount,
-            fee: transaction.fee,
+            amount: u64::try_from(transaction.amount).expect("block body carries u64"),
+            fee: u64::try_from(transaction.fee).expect("block body carries u64"),
             timestamp: transaction.timestamp,
             nonce: transaction.nonce,
             signature: transaction.signature.clone(),

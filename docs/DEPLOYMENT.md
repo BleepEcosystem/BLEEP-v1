@@ -47,10 +47,12 @@ BLEEP_STATE_DIR="$HOME/.bleep/dev-state" \
 ./target/release/bleep
 ```
 
-The node defaults to P2P `0.0.0.0:7700` and RPC `0.0.0.0:8545`; bind RPC to
-loopback for local-only use. The RPC interface is plain HTTP. Put an
-authenticated TLS reverse proxy in front of it before exposing it beyond a
-trusted host network.
+The node defaults to P2P `127.0.0.1:7700` and RPC `127.0.0.1:8545`. A
+non-loopback `BLEEP_RPC_LISTEN_ADDR` aborts startup unless
+`BLEEP_RPC_ALLOW_PUBLIC_BIND=1` is also set: the RPC interface is plain HTTP, so
+exposing it is an explicit decision. Put an authenticated TLS reverse proxy in
+front of it before exposing it beyond a trusted host network, and set
+`BLEEP_RPC_ALLOWED_ORIGINS` if a browser client on another origin must call it.
 
 The current block producer is capped at 27 transactions per block and targets
 one-second slots; the cap leaves room for maximum-sized transactions, block

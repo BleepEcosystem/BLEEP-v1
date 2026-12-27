@@ -44,6 +44,12 @@ license = "MIT OR Apache-2.0"
 description = "BLEEP Blockchain - AI-powered, quantum-secure, cross-chain decentralized ecosystem."
 repository = "https://github.com/darulfikr62-droid/BLEEP-v1"
 
+# The node wiring is a library so it can be tested without spawning the process;
+# `src/bin/main.rs` is a thin entry point over `bleep_node::run`.
+[lib]
+name = "bleep_node"
+path = "src/lib.rs"
+
 [[bin]]
 name = "bleep_admin"
 path = "src/bin/bleep_admin.rs"
@@ -123,3 +129,14 @@ mockall = "0.12.1"
 
 [patch.crates-io]
 proc-macro-error2 = { path = "vendor/proc-macro-error2" }
+
+# Wrap-around on an integer is a bug, never a policy in this codebase: balances,
+# nonces and block indices are all consensus state. `cargo test` already runs with
+# overflow checks on, so anything that would wrap here is a path the test suite
+# exercises under the same rule; keeping the check in release removes the
+# difference between "tested" and "shipped". Arithmetic that intends to saturate
+# uses `saturating_*` explicitly. If a benchmark shows a hot loop paying for this,
+# add a dedicated profile for it rather than turning the check off for the node.
+[profile.release]
+overflow-checks = true
+debug-assertions = false

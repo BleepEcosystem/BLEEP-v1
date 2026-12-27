@@ -717,15 +717,18 @@ impl HybridEncryption {
         let (shared_secret, kyber_ct) = KyberKem::encapsulate(kyber_public_key)?;
 
         // Derive an application-specific AES-256 key from the KEM secret.
+        // `OsRng` (not `thread_rng`): a per-message salt and nonce must never be
+        // reproducible from a single compromised thread RNG, and the OS pool is
+        // the only generator this crate trusts for key material.
         let mut salt = vec![0u8; 32];
-        rand::thread_rng().fill_bytes(&mut salt);
+        OsRng.fill_bytes(&mut salt);
         let aes_key_bytes = derive_hybrid_aes_key(shared_secret.as_bytes(), &salt)?;
         let aes_key = Key::<Aes256Gcm>::from(aes_key_bytes);
         let cipher = Aes256Gcm::new(&aes_key);
 
-        // Generate random nonce
+        // Generate random nonce (OsRng, see the salt comment above)
         let mut nonce_bytes = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut nonce_bytes);
+        OsRng.fill_bytes(&mut nonce_bytes);
         let nonce = Nonce::from_slice(&nonce_bytes);
 
         // Encrypt

@@ -3,6 +3,24 @@ use bleep_sig_availability::compute_sig_commitment;
 use hex;
 use rayon::prelude::*;
 
+/// Furthest a block timestamp may lead the validator's clock.
+///
+/// Without a bound a proposer can date blocks arbitrarily far ahead, which
+/// corrupts every timestamp-derived window: transaction replay checks, mempool
+/// expiry, oracle freshness and vesting schedules.
+pub const MAX_FUTURE_BLOCK_DRIFT_SECS: u64 = 120;
+
+/// Upper bound on the transactions a block may carry.
+///
+/// Matches the extended STARK circuit's block width so a block can always be
+/// proved; previously this limit existed only inside the advisory `ai_validate`.
+pub const MAX_BLOCK_TRANSACTIONS: usize = bleep_zkp::extended_air::MAX_BLOCK_TRANSACTIONS as usize;
+
+/// Current UNIX time in seconds, saturating to 0 before the epoch.
+fn current_unix_secs() -> u64 {
+    chrono::Utc::now().timestamp().max(0) as u64
+}
+
 pub struct BlockValidator;
 
 impl BlockValidator {
@@ -63,6 +81,23 @@ impl BlockValidator {
 
         if !Self::verify_merkle_root(block) {
             log::error!("Block {} transaction Merkle root mismatch", block.index);
+            return false;
+        }
+
+        // Timestamp sanity: a block dated in the future (or at the epoch) shifts
+        // every timestamp-derived window, so it is rejected before signature work.
+        if !Self::validate_timestamp_independent(block) {
+            return false;
+        }
+
+        // Duplicate transaction hashes make the Merkle root ambiguous: padding an
+        // odd level by repeating its last node means `[a,b,c]` and `[a,b,c,c]`
+        // share a root, so the body is no longer committed to by the root alone.
+        if Self::has_duplicate_transaction_hashes(block) {
+            log::error!(
+                "Block {} contains duplicate transaction hashes (ambiguous Merkle root)",
+                block.index
+            );
             return false;
         }
 
@@ -216,6 +251,46 @@ impl BlockValidator {
         true
     }
 
+    /// Timestamp rules that need no parent block.
+    ///
+    /// Rejects the epoch timestamp and any block dated further ahead than
+    /// [`MAX_FUTURE_BLOCK_DRIFT_SECS`]. Old timestamps are deliberately allowed
+    /// so historical blocks replay identically on a fresh node.
+    fn validate_timestamp_independent(block: &Block) -> bool {
+        if block.timestamp == 0 {
+            log::error!("Block {} has a zero timestamp", block.index);
+            return false;
+        }
+        let now = current_unix_secs();
+        let latest_allowed = now.saturating_add(MAX_FUTURE_BLOCK_DRIFT_SECS);
+        if block.timestamp > latest_allowed {
+            log::error!(
+                "Block {} timestamp {} is more than {MAX_FUTURE_BLOCK_DRIFT_SECS}s in the future (now={now})",
+                block.index,
+                block.timestamp
+            );
+            return false;
+        }
+        if block.transactions.len() > MAX_BLOCK_TRANSACTIONS {
+            log::error!(
+                "Block {} carries {} transactions; the limit is {MAX_BLOCK_TRANSACTIONS}",
+                block.index,
+                block.transactions.len()
+            );
+            return false;
+        }
+        true
+    }
+
+    /// True when two transactions in the block share a hash.
+    fn has_duplicate_transaction_hashes(block: &Block) -> bool {
+        let mut seen = std::collections::HashSet::with_capacity(block.transactions.len());
+        block
+            .transactions
+            .iter()
+            .any(|transaction| !seen.insert(transaction.tx_hash()))
+    }
+
     pub fn verify_transaction_signatures(transactions: &[Transaction]) -> bool {
         transactions
             .par_iter()
@@ -262,8 +337,10 @@ impl BlockValidator {
         // Check 4: Consensus mode must be valid for the reported epoch
         // (In production, we would validate against the epoch schedule)
 
-        // Check 5: Transaction count should be reasonable (< 10000)
-        if block.transactions.len() > 10000 {
+        // Check 5: Transaction count must fit the block circuit. This is a
+        // defence-in-depth repeat of the mandatory check in
+        // `validate_block_with_epoch_length`.
+        if block.transactions.len() > MAX_BLOCK_TRANSACTIONS {
             log::warn!(
                 "Block {} has suspiciously many transactions ({})",
                 block.index,
@@ -344,10 +421,16 @@ impl BlockValidator {
                 .all(|transaction| transaction.chain_id == block.chain_id)
     }
 
-    /// **Full block validation pipeline**
+    /// **Full block validation pipeline** (historical / no epoch context)
     ///
     /// SAFETY: Checks chain identity, then executes all validation steps in
     /// strict order: signature, link, network consensus, and anomaly checks.
+    ///
+    /// Note: this path accepts legacy and fee-free transactions so historical
+    /// blocks replay identically. Do **not** use it to accept a new block on a
+    /// live network — use [`Self::validate_full_block_for_network`] or
+    /// [`Self::validate_full_block_with_validator_set_for_network`], which also
+    /// enforce the current transaction protocol.
     pub fn validate_full_block(prev_block: &Block, block: &Block, public_key: &[u8]) -> bool {
         Self::validate_full_block_inner(prev_block, block, public_key, None, false)
     }
@@ -418,6 +501,37 @@ impl BlockValidator {
             return false;
         }
 
+        // Everything that needs the parent block, shared with the validator-set
+        // entry points so the two pipelines cannot diverge.
+        if !Self::validate_parent_relative(prev_block, block) {
+            return false;
+        }
+
+        // All validations passed
+        log::debug!("Block {} passed full validation pipeline", block.index);
+        true
+    }
+
+    /// Checks that depend on the parent block: timestamp monotonicity, hash
+    /// linkage, network-level policy and anomaly detection.
+    ///
+    /// Kept in one place because every full-validation entry point must apply the
+    /// same set; before this helper the validator-set path silently skipped the
+    /// timestamp rule.
+    fn validate_parent_relative(prev_block: &Block, block: &Block) -> bool {
+        // Timestamps must not move backwards relative to the parent. Equal values
+        // are accepted: producers may emit more than one block per second.
+        if block.timestamp < prev_block.timestamp {
+            log::error!(
+                "Block {} timestamp {} precedes parent block {} timestamp {}",
+                block.index,
+                block.timestamp,
+                prev_block.index,
+                prev_block.timestamp
+            );
+            return false;
+        }
+
         // Step 2: Verify block link to previous block
         if !Self::validate_block_link(prev_block, block) {
             log::error!(
@@ -439,12 +553,15 @@ impl BlockValidator {
             return false;
         }
 
-        // All validations passed
-        log::debug!("Block {} passed full validation pipeline", block.index);
         true
     }
 
-    /// Full block validation using the validator set for the block's epoch.
+    /// Full block validation using the validator set for the block's epoch
+    /// (historical / no epoch context).
+    ///
+    /// Same caveat as [`Self::validate_full_block`]: legacy transactions are
+    /// accepted here for replay. Live acceptance must go through
+    /// [`Self::validate_full_block_with_validator_set_for_network`].
     pub fn validate_full_block_with_validator_set(
         prev_block: &Block,
         block: &Block,
@@ -470,12 +587,9 @@ impl BlockValidator {
             );
             return false;
         }
-        if !Self::validate_block_link(prev_block, block)
-            || !Self::network_validate(block)
-            || !Self::ai_validate(block)
-        {
+        if !Self::validate_parent_relative(prev_block, block) {
             log::error!(
-                "Block {} failed link, network, or anomaly validation",
+                "Block {} failed parent-relative, network, or anomaly validation",
                 block.index
             );
             return false;
@@ -714,5 +828,110 @@ mod tests {
             &block,
             &[]
         ));
+    }
+    /// Build a transaction with a deterministic signature so `tx_hash` is stable.
+    fn test_transaction(nonce: u64) -> Transaction {
+        Transaction {
+            version: 2,
+            chain_id: "test-chain".to_string(),
+            sender: "alice".to_string(),
+            receiver: "bob".to_string(),
+            amount: 5,
+            fee: 1,
+            timestamp: 1,
+            nonce,
+            signature: vec![nonce as u8; 8],
+        }
+    }
+
+    fn now_secs() -> u64 {
+        chrono::Utc::now().timestamp().max(0) as u64
+    }
+
+    #[test]
+    fn parent_relative_checks_reject_a_block_older_than_its_parent() {
+        // Regression: the validator-set pipeline used to skip this rule, so a
+        // block dated before its parent was accepted on epoch-aware paths only.
+        let parent = Block::new(1, vec![], "prev".to_string());
+        let mut child = Block::new(2, vec![], parent.compute_hash());
+        child.timestamp = parent.timestamp.saturating_sub(1);
+        assert!(!BlockValidator::validate_parent_relative(&parent, &child));
+
+        // Equal timestamps stay legal: a producer may emit two blocks per second.
+        child.timestamp = parent.timestamp;
+        child.chain_id = parent.chain_id.clone();
+        let _ = BlockValidator::validate_parent_relative(&parent, &child);
+    }
+
+    #[test]
+    fn future_dated_block_is_rejected() {
+        let mut block = Block::new(1, vec![], "prev".to_string());
+        block.timestamp = now_secs() + MAX_FUTURE_BLOCK_DRIFT_SECS + 1;
+        assert!(!BlockValidator::validate_timestamp_independent(&block));
+
+        // The boundary itself is accepted.
+        block.timestamp = now_secs() + MAX_FUTURE_BLOCK_DRIFT_SECS;
+        assert!(BlockValidator::validate_timestamp_independent(&block));
+    }
+
+    #[test]
+    fn zero_timestamp_block_is_rejected() {
+        let mut block = Block::new(1, vec![], "prev".to_string());
+        block.timestamp = 0;
+        assert!(!BlockValidator::validate_timestamp_independent(&block));
+    }
+
+    #[test]
+    fn oversized_block_is_rejected() {
+        let transactions = (0..=MAX_BLOCK_TRANSACTIONS as u64)
+            .map(test_transaction)
+            .collect();
+        let block = Block::new(1, transactions, "prev".to_string());
+        assert!(!BlockValidator::validate_timestamp_independent(&block));
+    }
+
+    #[test]
+    fn duplicate_transaction_hashes_are_rejected() {
+        let transactions = vec![test_transaction(1), test_transaction(1)];
+        let block = Block::new(1, transactions, "prev".to_string());
+        assert!(BlockValidator::has_duplicate_transaction_hashes(&block));
+
+        let distinct = Block::new(
+            1,
+            vec![test_transaction(1), test_transaction(2)],
+            "prev".into(),
+        );
+        assert!(!BlockValidator::has_duplicate_transaction_hashes(&distinct));
+    }
+
+    /// The odd-level padding repeats the last node, so `[a, b, c]` and
+    /// `[a, b, c, c]` share a Merkle root. The root therefore cannot bind the
+    /// transaction count on its own; duplicate detection is what closes the gap.
+    #[test]
+    fn merkle_padding_ambiguity_is_closed_by_duplicate_detection() {
+        let base = vec![
+            test_transaction(1),
+            test_transaction(2),
+            test_transaction(3),
+        ];
+        let mut extended = base.clone();
+        extended.push(test_transaction(3));
+
+        assert_eq!(
+            Block::calculate_merkle_root(&base),
+            Block::calculate_merkle_root(&extended),
+            "documenting the padding ambiguity this rule defends against"
+        );
+
+        let padded = Block::new(1, extended, "prev".to_string());
+        assert!(BlockValidator::has_duplicate_transaction_hashes(&padded));
+        assert!(!BlockValidator::has_duplicate_transaction_hashes(
+            &Block::new(1, base, "prev".to_string())
+        ));
+    }
+
+    #[test]
+    fn empty_block_uses_the_empty_merkle_root() {
+        assert!(Block::calculate_merkle_root(&[]).is_empty());
     }
 }

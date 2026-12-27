@@ -5,13 +5,10 @@
 # fetch them over github.com and rebuild the vendor directory byte-for-byte.
 name: offline-vendor
 
+# Manual dispatch only: this is a one-shot helper, and the previous `push`
+# trigger pointed at a retired agent branch, so the workflow could never fire.
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - arena/a779d7c5-bleep-v1
-    paths:
-      - .github/workflows/offline-vendor.yml
 
 permissions:
   contents: write

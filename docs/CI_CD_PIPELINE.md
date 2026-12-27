@@ -460,4 +460,4 @@ For CI/CD issues or improvements:
 - [GitHub Actions Documentation](https://docs.github.com/en/actions)
 - [Rust Build Performance](https://doc.rust-lang.org/cargo/profiles/)
 - [Docker Best Practices](https://docs.docker.com/develop/dev-best-practices/)
-- [BLEEP Architecture](architecture.md)
+- [BLEEP Architecture](codebase-architecture.md)

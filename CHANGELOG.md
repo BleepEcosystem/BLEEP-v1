@@ -11,6 +11,147 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- **Fifteen-finding repository audit remediation.** Consensus, bridge,
+  cryptography and operational defaults were reviewed end to end; each fix below
+  landed with a regression test where behaviour changed.
+- **Block acceptance is stricter** (`crates/bleep-core/src/block_validation.rs`):
+  timestamps may not be zero or more than 120 s in the future, transaction
+  hashes must be unique within a block (a duplicate made the Merkle root
+  ambiguous under last-node padding), the block body is capped at
+  `MAX_BLOCK_TRANSACTIONS`, and a child block may not predate its parent. All
+  four run on every signature path through a shared `validate_parent_relative`.
+- **Height continuity** (`blockchain.rs`): a block whose index is not exactly
+  `parent + 1` is rejected, so an unknown-index block can no longer be spliced in,
+  and a second genesis block is refused.
+- **Extended-proof signer binding** (`block.rs`, `bleep-zkp`): the
+  `sk_seed_hash` public input used to commit to `SHA3(secret_key)`, which no
+  verifier could check. From protocol version 6 it is
+  `signer_key_commitment(validator_pk_hash)`, and `Block::verify_zkp()` rejects any
+  proof at or above `SK_SEED_BINDING_PROTOCOL_VERSION` whose commitment does not
+  match the block signer. Protocol-5 blocks remain verifiable for history replay.
+- **Auth tokens are bound to their issuer by default**
+  (`bleep-auth`, `src/bin/main.rs`): `TokenBinding::IssuerBound` is the default and
+  a token minted by one node is rejected by another; `portable` restores the old
+  behaviour and must be requested explicitly via `BLEEP_JWT_TOKEN_BINDING`.
+- **P2P decoders are bounded by the frame size** (`bleep-p2p`): the five 64 MiB
+  `bincode` limits are now `MAX_WIRE_MESSAGE_BYTES` (2 MiB, identical to
+  `MAX_FRAME_BYTES`), the persisted-identity decoder matches its 16 KiB file cap,
+  and the anomaly gate no longer advertises a "temporary" 64 MiB payload budget.
+- **Key material comes from the OS RNG** (`pq_crypto.rs`): the hybrid-encryption
+  salt and nonce use `OsRng` instead of `thread_rng`.
+- **Panic paths removed**: shard-registry construction returns a typed error
+  instead of `expect`-panicking at startup, shard state updates return
+  `StateUpdateError` instead of panicking on overflow, and shard snapshots
+  (version 2) reject unknown formats rather than misreading them.
+- **Proof-of-concept gates got teeth**: `scripts/check_no_stub_verifiers.sh`
+  gained rules for log-then-succeed verifiers, sleep-as-proof and hard-coded
+  verification results, and every gate now has negative/positive fixtures run by
+  `scripts/tests/test_gates.sh` in CI.
+- **The clock guard shuts down gracefully** (`src/bin/main.rs`): the monitor no
+  longer calls `std::process::exit` from a task (which skipped flushing the state
+  database). It tolerates six consecutive failed checks, raises a shutdown
+  notification, and the main path persists state before returning an error. The
+  tripped flag is checked before the wait as well, because `Notify::notify_waiters`
+  only wakes already-registered waiters.
+- **No `u128` overflow in the fee curve** (`fee_market.rs`): utilization is clamped
+  before the fixed-point exponentiation, so an unvalidated `utilization_bps` above
+  10 000 cannot panic with `overflow-checks` on (it saturates at 100x); reputation
+  decay skips its loop when the rate is 100, so a caller-supplied epoch gap cannot
+  spin. An empty shard-state batch is a no-op rather than an "inconsistent state".
+
+### Changed
+
+- **Transaction money is `u128` end to end** (`bleep-core`, `bleep-consensus`,
+  `bleep-rpc`, `bleep-cli`): `ZKTransaction.amount` and `.fee` now match ledger
+  balances, reservations and fee totals instead of living in a narrower world than
+  the ledger they settle against. The signed payload still commits to `u64`, so a
+  single transaction is bounded by `MAX_TRANSACTION_AMOUNT` and every narrowing is
+  checked — `ZKTransaction::payload_amount`/`payload_fee`,
+  `Transaction::from_ledger`, `from_block_transaction` — never an `as` cast.
+  `MIN_TRANSACTION_FEE` is `u128`. RPC `TxReq`/`MintReq`/`StakeRequest` accept the
+  full ledger width, and a stake that the payload cannot represent is a 400, not a
+  truncated stake. Transaction IDs are unchanged for every transaction the network
+  can carry, because the preimage did not change; an out-of-range transaction gets
+  a domain-separated ID so it can never collide with a valid one.
+- **The node is a library** (`src/lib.rs`, `src/node/mod.rs`, `src/bin/main.rs`):
+  the ~4.9k lines of startup, wiring and supervision moved out of the binary into
+  the `bleep_node` library, so `cargo test -p bleep-root --lib` exercises them. The
+  entry point now only installs logging, prints the banner, awaits
+  `bleep_node::run()` and turns `Err` into a logged reason plus a non-zero exit
+  status; the six `process::exit(1)` calls that used to live inside `run()` return
+  errors instead, so destructors run and buffered logs are flushed on a failed
+  startup.
+- **RPC exposure defaults** (`crates/bleep-rpc`, `src/node/mod.rs`): the server
+  binds `127.0.0.1:8545` and refuses a non-loopback address unless
+  `BLEEP_RPC_ALLOW_PUBLIC_BIND=1`; cross-origin access is off unless
+  `BLEEP_RPC_ALLOWED_ORIGINS` names origins (or `*`), with malformed entries
+  logged and dropped instead of panicking inside `warp::cors`.
+- **Faucet and public mint are gated on chain identity** (`bleep-rpc`): a
+  production chain ID (`BLEEP-Mainnet`, kept in sync with
+  `config/mainnet_config.json` by a test) disables both endpoints regardless of
+  `BLEEP_FAUCET_ENABLED` or `BLEEP_ENABLE_PUBLIC_MINT`.
+- **Deterministic economics** (`bleep-economics`, `bleep-governance`): the
+  congestion multiplier is computed with `u128` fixed point instead of
+  `f64::powf`, and reputation decay uses integer arithmetic instead of
+  `f64::powi`; both are pinned by tests. `[profile.release]` now keeps
+  `overflow-checks = true`.
+- **Shard state arithmetic is `u128` micro-BLEEP end to end**
+  (`bleep-state`): `ShardTransfer` carries `u128` amounts and fees, fees are
+  burned, updates are staged on a clone and committed via `mem::swap`, and the
+  wire `u64` value is widened losslessly at the boundary. `ai::anomaly_detector`
+  is a deterministic detector (supply-cap, shard-key mismatch, root/balance
+  mismatch) rather than a stub returning `false`.
+- **`docs/architecture.md` is now `docs/codebase-architecture.md`** and
+  `docs/ARCHITECTURE.md` is `docs/bleep-connect-architecture.md`: two paths
+  differing only in case cannot coexist on macOS or Windows checkouts. Content
+  was renamed, not merged.
+- **CI**: `ci-pass` now requires `chaos-baseline` (a failing resilience gate could
+  previously leave the required check green); the release build/publish workflow
+  is split so pull requests cannot push to `bin-artifacts`/`bin-logs`; the
+  `offline-vendor` helper no longer carries a trigger for a retired branch.
+- **The RPC bind policy is documented and scripted, not just enforced**: the
+  devnet example, deployment guide, README and node tutorial now state the
+  `127.0.0.1:8545` default and `BLEEP_RPC_ALLOW_PUBLIC_BIND`, and
+  `scripts/run-validator.sh` refuses a non-loopback `RPC_LISTEN_ADDR` before
+  `exec` unless the operator opted in.
+- **DX**: `make check` runs the repository gates plus
+  `cargo check --all-targets`, `make test-crate CRATE=...` and
+  `make test-nextest` exist, the Makefile no longer forces `--jobs 1`, and
+  `.vscode/tasks.json` covers the same targets.
+
+### Added
+
+- **Offline type-check harness** (`scripts/offline_typecheck/`): without a package
+  registry `cargo check` cannot resolve dependencies, so `run.sh` compiles
+  `crates/bleep-core/src/{transaction,mempool}.rs` against hand-written stubs of
+  the APIs they touch. It proves those two files type-check — field widths,
+  conversions, trait bounds, borrow and async shapes — and with `--test` it runs
+  five unit tests, including the money-width tests and the transaction-id
+  equivalence between the mempool and blocks. It says nothing about the rest of
+  the workspace.
+
+- `scripts/check_rpc_auth_coverage.sh`: fails when a mutating JSON-RPC route is
+  registered without an authorization filter. Four intentionally public writes
+  (intent submission, the chain-gated faucet, login, login challenge) are listed
+  with written reasons; everything else must carry `auth_filter_with_permission`.
+- `scripts/check_no_orphan_sources.sh`: fails when a `.rs` file under
+  `crates/*/src/` is unreachable from its crate's module tree, with a transitive
+  resolver (inline `mod` blocks included) and self-tests.
+- `archive/` with `archive/README.md`: the 33 unreachable sources identified by
+  the audit moved out of `crates/` (never deleted), including three files
+  (`off_chain_voting.rs`, `self_amending.rs`, `bleep-rpc/src/rpc.rs`) that had
+  stopped parsing without anyone noticing. Every remaining `.rs` file under
+  `crates/` now parses.
+- `docs/07-operations/environment-reference.md`: the enforced contract for every
+  startup variable, including the three new ones
+  (`BLEEP_JWT_TOKEN_BINDING`, `BLEEP_ALLOW_EPHEMERAL_JWT_SECRET`,
+  `BLEEP_RPC_ALLOW_PUBLIC_BIND`) and `BLEEP_RPC_ALLOWED_ORIGINS`.
+- Crate READMEs for `bleep-sig-availability` and the ten `bleep-connect-*`
+  crates, each stating what the crate does, what it does **not** do, and which
+  tests exist (including the seven that have none yet).
+
 ### Changed
 - **Repository review remediation (H1–H4, M1–M4):** licensing reconciled across `README`, `NOTICE`, `CONTRIBUTING`, `docs/architecture.md`, and per-crate LICENSE files (dual MIT/Apache-2.0 stated consistently; `bleep-ai` matches its MIT LICENSE; `bleep-vm` keeps BSL-1.1); AI-consensus documentation made honest — the deterministic `AdaptiveModeRecommender` in `legacy_adaptive_logic.rs` replaces the aspirational `AIAdaptiveConsensus` stub and `ai_adaptive_logic.rs` is gone; `.well-known/security.txt` now points at this repository; `cargo-deny` consolidated into the workspace `deny.toml` with CI running `cargo deny check all` and `.cargo/audit.toml`/`deny.toml` ignore lists synced (39 IDs); 56 orphaned source files removed across 13 crates with READMEs updated; `bleep-rpc` unit tests extracted to `src/tests.rs` / `src/tests_sprint8.rs` and `rpc_routes_with_state` split into node-status / transaction / chain-query / validator route-group functions
 - **PBFT protocol V3 coordinated upgrade:** proposals now carry their view and a verifiable count-and-stake-quorum view-change certificate; certified views select deterministic round-based proposers and reset at finalized heights. The message tag is `BLEEP_PBFT_V3`; all validators must upgrade together

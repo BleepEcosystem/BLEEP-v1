@@ -107,9 +107,16 @@ pub struct ZKTransaction {
     pub chain_id: String,
     pub sender: String,
     pub receiver: String,
-    pub amount: u64,
+    /// Transferred amount in micro-BLEEP.
+    ///
+    /// `u128` matches the authoritative ledger (`StateManager` balances) and
+    /// every reservation sum, so no ledger arithmetic can overflow here. A
+    /// single transaction is still bounded by [`MAX_TRANSACTION_AMOUNT`],
+    /// because the signed payload commits to a `u64`; the bound is enforced by
+    /// [`ZKTransaction::payload_amount`] and never by truncation.
+    pub amount: u128,
     #[serde(default)]
-    pub fee: u64,
+    pub fee: u128,
     pub timestamp: u64,
     pub nonce: u64,
     pub signature: Vec<u8>,
@@ -180,6 +187,77 @@ fn configured_pool_limit(name: &str, requested: usize, ceiling: usize) -> usize 
 pub const MAX_TRANSACTION_BYTES: usize = 60 * 1024;
 pub const MIN_TRANSACTION_FEE: u64 = 1;
 
+/// Largest `amount` or `fee` a single signed transaction can carry.
+///
+/// The signed payload (`bleep_crypto::tx_signer::tx_payload*`) commits to `u64`
+/// money fields, so a larger value could never be authorized by any signature and
+/// must be rejected rather than truncated. This is a *per-transaction* ceiling,
+/// not a ledger one: balances, reservation sums and fee totals are `u128`, and the
+/// protocol supply cap (2·10^8 BLEEP = 2·10^14 micro-BLEEP) is far below it.
+pub const MAX_TRANSACTION_AMOUNT: u128 = u64::MAX as u128;
+
+/// A money value outside the range the signed payload can commit to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoneyRangeError {
+    /// Field name (`"amount"` or `"fee"`).
+    pub field: &'static str,
+    /// Rejected value.
+    pub value: u128,
+}
+
+impl std::fmt::Display for MoneyRangeError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "transaction {} {} exceeds the maximum {} the signed payload can carry",
+            self.field, self.value, MAX_TRANSACTION_AMOUNT
+        )
+    }
+}
+
+impl std::error::Error for MoneyRangeError {}
+
+/// Narrow a ledger money value to the `u64` width of the signed payload.
+///
+/// Returns an error instead of truncating: a silent wrap here would let two
+/// different amounts produce the same signed bytes.
+pub fn payload_money(field: &'static str, value: u128) -> Result<u64, MoneyRangeError> {
+    u64::try_from(value).map_err(|_| MoneyRangeError { field, value })
+}
+
+/// Ledger view of a committed block-body transaction.
+///
+/// Widening, so it cannot fail: the block body's `u64` money always fits the
+/// ledger's `u128`.
+pub fn from_block_transaction(transaction: &crate::block::Transaction) -> ZKTransaction {
+    ZKTransaction {
+        version: transaction.version,
+        chain_id: transaction.chain_id.clone(),
+        sender: transaction.sender.clone(),
+        receiver: transaction.receiver.clone(),
+        amount: u128::from(transaction.amount),
+        fee: u128::from(transaction.fee),
+        timestamp: transaction.timestamp,
+        nonce: transaction.nonce,
+        signature: transaction.signature.clone(),
+    }
+}
+
+/// Deterministic hash for a transaction whose money fields cannot be represented
+/// in the signed payload.
+///
+/// Domain separated from [`bleep_crypto::tx_signer::tx_payload`], so such a
+/// transaction never shares an id with a valid one; and it commits to all 16 bytes
+/// of each field, so two out-of-range transactions never collide either.
+pub fn out_of_range_transaction_hash(amount: u128, fee: u128) -> String {
+    use sha3::{Digest, Sha3_256};
+    let mut hasher = Sha3_256::new();
+    hasher.update(b"BLEEP_TX_OUT_OF_RANGE_ID_V1\0");
+    hasher.update(amount.to_le_bytes());
+    hasher.update(fee.to_le_bytes());
+    hex::encode(hasher.finalize())
+}
+
 pub fn pending_admission_allowed(
     state: &StateManager,
     pending: &[ZKTransaction],
@@ -208,13 +286,15 @@ pub fn pending_admission_allowed(
         .iter()
         .filter(|tx| tx.sender == candidate.sender)
         .try_fold(0u128, |total, tx| {
-            total.checked_add(tx.amount as u128 + tx.fee as u128)
+            total.checked_add(tx.amount.checked_add(tx.fee)?)
         });
     let Some(reserved) = reserved else {
         return false;
     };
-    let Some(required) = reserved.checked_add(candidate.amount as u128 + candidate.fee as u128)
-    else {
+    let Some(candidate_total) = candidate.amount.checked_add(candidate.fee) else {
+        return false;
+    };
+    let Some(required) = reserved.checked_add(candidate_total) else {
         return false;
     };
     required <= state.get_balance(&candidate.sender)
@@ -228,7 +308,9 @@ pub fn transaction_size(transaction: &ZKTransaction) -> usize {
         .saturating_add(transaction.receiver.len())
         .saturating_add(transaction.signature.len())
         .saturating_add(std::mem::size_of::<u16>())
-        .saturating_add(4 * std::mem::size_of::<u64>())
+        // amount + fee are u128, timestamp + nonce are u64.
+        .saturating_add(2 * std::mem::size_of::<u128>())
+        .saturating_add(2 * std::mem::size_of::<u64>())
 }
 
 pub fn compact_transaction_size(transaction: &ZKTransaction) -> Result<usize, String> {
@@ -240,8 +322,8 @@ pub fn compact_transaction_size(transaction: &ZKTransaction) -> Result<usize, St
 pub fn compare_fee_priority(left: &ZKTransaction, right: &ZKTransaction) -> std::cmp::Ordering {
     let left_size = transaction_size(left).max(1) as u128;
     let right_size = transaction_size(right).max(1) as u128;
-    (left.fee as u128 * right_size)
-        .cmp(&(right.fee as u128 * left_size))
+    (left.fee * right_size)
+        .cmp(&(right.fee * left_size))
         .then_with(|| left.get_hash().cmp(&right.get_hash()))
 }
 
@@ -328,7 +410,7 @@ pub fn transaction_execution_receiver(
 
 impl ZKTransaction {
     /// Creates a new ZKP transaction and signs it with quantum-safe signature (SPHINCS+)
-    pub fn new(sender: &str, receiver: &str, amount: u64, quantum_secure: &QuantumSecure) -> Self {
+    pub fn new(sender: &str, receiver: &str, amount: u128, quantum_secure: &QuantumSecure) -> Self {
         let timestamp = Utc::now().timestamp() as u64;
         let data = format!("{}{}{}{}", sender, receiver, amount, timestamp);
         let signature = quantum_secure.sign(data.as_bytes());
@@ -354,18 +436,38 @@ impl ZKTransaction {
         quantum_secure.verify(data.as_bytes(), &self.signature)
     }
 
+    /// Money fields narrowed to the width the signed payload commits to.
+    ///
+    /// Signing and verification must use exactly these values; a transaction whose
+    /// amount or fee does not fit returns [`MoneyRangeError`] instead of a silently
+    /// truncated payload.
+    pub fn payload_amount(&self) -> Result<u64, MoneyRangeError> {
+        payload_money("amount", self.amount)
+    }
+
+    /// See [`ZKTransaction::payload_amount`].
+    pub fn payload_fee(&self) -> Result<u64, MoneyRangeError> {
+        payload_money("fee", self.fee)
+    }
+
     /// Verify the versioned transaction signature and bind its key to `sender`.
     pub fn verify_account_authorization(&self) -> bool {
         const SPHINCS_PK_LEN: usize = 64;
         if self.chain_id.is_empty() || self.signature.len() <= SPHINCS_PK_LEN {
             return false;
         }
+        // An out-of-range amount or fee cannot be authorized by any signature: the
+        // payload commits to `u64`, so refuse rather than sign over a truncated
+        // value.
+        let (Ok(amount), Ok(fee)) = (self.payload_amount(), self.payload_fee()) else {
+            return false;
+        };
         let (pk_bytes, sig_bytes) = self.signature.split_at(SPHINCS_PK_LEN);
         if !bleep_crypto::account_address_matches_public_key(&self.sender, pk_bytes) {
             return false;
         }
         let payload = match self.version {
-            1 if self.fee == 0 => match parse_validator_stake_receiver(&self.receiver) {
+            1 if fee == 0 => match parse_validator_stake_receiver(&self.receiver) {
                 Ok(Some(action)) => bleep_crypto::tx_signer::validator_stake_payload(
                     &self.chain_id,
                     &self.sender,
@@ -374,7 +476,7 @@ impl ZKTransaction {
                         kyber_public_key: &action.kyber_public_key,
                         vrf_public_key: &action.vrf_public_key,
                     },
-                    self.amount,
+                    amount,
                     self.timestamp,
                     self.nonce,
                 ),
@@ -382,13 +484,13 @@ impl ZKTransaction {
                     &self.chain_id,
                     &self.sender,
                     &self.receiver,
-                    self.amount,
+                    amount,
                     self.timestamp,
                     self.nonce,
                 ),
                 Err(_) => return false,
             },
-            2 if self.fee > 0 => match parse_validator_stake_receiver(&self.receiver) {
+            2 if fee > 0 => match parse_validator_stake_receiver(&self.receiver) {
                 Ok(Some(action)) => bleep_crypto::tx_signer::validator_stake_payload_v2(
                     &self.chain_id,
                     &self.sender,
@@ -397,8 +499,8 @@ impl ZKTransaction {
                         kyber_public_key: &action.kyber_public_key,
                         vrf_public_key: &action.vrf_public_key,
                     },
-                    self.amount,
-                    self.fee,
+                    amount,
+                    fee,
                     self.timestamp,
                     self.nonce,
                 ),
@@ -406,8 +508,8 @@ impl ZKTransaction {
                     &self.chain_id,
                     &self.sender,
                     &self.receiver,
-                    self.amount,
-                    self.fee,
+                    amount,
+                    fee,
                     self.timestamp,
                     self.nonce,
                 ),
@@ -483,5 +585,78 @@ impl TransactionManager {
             .multi_hop_routing
             .forward_message(route, P2PMessage::Transaction(transaction))
             .await;
+    }
+}
+
+#[cfg(test)]
+mod money_width_tests {
+    use super::*;
+
+    fn ledger_tx(amount: u128, fee: u128) -> ZKTransaction {
+        ZKTransaction {
+            version: 2,
+            chain_id: bleep_crypto::DEFAULT_CHAIN_ID.to_string(),
+            sender: "BLEEP1sender".to_string(),
+            receiver: "BLEEP1receiver".to_string(),
+            amount,
+            fee,
+            timestamp: 1_700_000_000,
+            nonce: 3,
+            signature: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn payload_money_rejects_values_the_signed_payload_cannot_hold() {
+        assert_eq!(payload_money("amount", 0).expect("zero fits"), 0);
+        assert_eq!(
+            payload_money("amount", MAX_TRANSACTION_AMOUNT).expect("boundary fits"),
+            u64::MAX
+        );
+        assert!(payload_money("fee", MAX_TRANSACTION_AMOUNT + 1).is_err());
+    }
+
+    #[test]
+    fn out_of_range_transactions_get_distinct_domain_separated_ids() {
+        let first = out_of_range_transaction_hash(MAX_TRANSACTION_AMOUNT + 1, 1);
+        let second = out_of_range_transaction_hash(MAX_TRANSACTION_AMOUNT + 2, 1);
+        assert_ne!(first, second);
+        assert_eq!(first.len(), 64);
+    }
+
+    #[test]
+    fn ledger_transactions_narrow_only_when_the_block_body_can_hold_them() {
+        let ledger = ledger_tx(42, 1);
+        assert_eq!(ledger.payload_amount().expect("fits"), 42);
+        assert_eq!(ledger.payload_fee().expect("fits"), 1);
+        let block = crate::block::Transaction::from_ledger(&ledger).expect("fits");
+        assert_eq!((block.amount, block.fee), (42, 1));
+
+        let oversized = ledger_tx(MAX_TRANSACTION_AMOUNT + 1, 1);
+        assert!(crate::block::Transaction::from_ledger(&oversized).is_none());
+        assert!(oversized.payload_amount().is_err());
+        // The id stays canonical and cannot collide with a valid transaction's.
+        assert_eq!(oversized.get_hash().len(), 64);
+        assert_ne!(oversized.get_hash(), ledger.get_hash());
+    }
+
+    #[test]
+    fn block_body_money_survives_the_round_trip() {
+        let block = crate::block::Transaction {
+            version: 2,
+            chain_id: bleep_crypto::DEFAULT_CHAIN_ID.to_string(),
+            sender: "BLEEP1sender".to_string(),
+            receiver: "BLEEP1receiver".to_string(),
+            amount: 3_000_000_000,
+            fee: 1,
+            timestamp: 1_700_000_000,
+            nonce: 7,
+            signature: Vec::new(),
+        };
+        let ledger = from_block_transaction(&block);
+        assert_eq!((ledger.amount, ledger.fee), (3_000_000_000, 1));
+        let back = crate::block::Transaction::from_ledger(&ledger).expect("fits");
+        assert_eq!((back.amount, back.fee), (block.amount, block.fee));
+        assert_eq!(back.nonce, block.nonce);
     }
 }

@@ -306,7 +306,7 @@ cargo run --release
 A successful startup produces a 16-step initialization sequence confirming: SPHINCS+ keypair
 generation (PK: 64 bytes), Kyber-1024 keypair generation (PK: 1,568 bytes), genesis block
 production, STARK prover/verifier initialization (no ceremony), and P2P node listening on
-`0.0.0.0:7700`. JSON-RPC available on `0.0.0.0:8545` (46 endpoints).
+`127.0.0.1:7700`. JSON-RPC available on `127.0.0.1:8545` (46 endpoints).
 
 ### Verify STARK Proof Determinism
 

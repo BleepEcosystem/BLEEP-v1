@@ -34,6 +34,15 @@ pub type InboundMessage = (NodeId, SecureMessage, Vec<u8>);
 
 /// Maximum encoded P2P frame body, excluding the 4-byte prefix; checked before allocation.
 pub const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
+
+/// Decoder limit for every wire message.
+///
+/// Identical to [`MAX_FRAME_BYTES`] on purpose: the frame layer already refuses
+/// to send or read a frame larger than that, so a decoder that accepts more is
+/// only reachable through a bug — and a 64 MiB limit there meant a malicious
+/// peer could make the node allocate 32× the intended per-message budget before
+/// any validation ran.
+pub const MAX_WIRE_MESSAGE_BYTES: usize = MAX_FRAME_BYTES;
 /// Anti-replay timestamp tolerance (seconds).
 const REPLAY_WINDOW_SECS: u64 = 30;
 /// Maximum number of live nonces retained for replay protection.
@@ -287,7 +296,7 @@ impl MessageProtocol {
         let payload = Self::read_frame_payload(stream).await?;
         bincode::serde::decode_from_slice::<WireFrame, _>(
             &payload,
-            bincode::config::standard().with_limit::<{ 64 * 1024 * 1024 }>(),
+            bincode::config::standard().with_limit::<MAX_WIRE_MESSAGE_BYTES>(),
         )
         .map(|(v, _)| v)
         .map_err(|e| P2PError::Serialization(e.to_string()))

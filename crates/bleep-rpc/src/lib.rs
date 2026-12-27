@@ -413,9 +413,10 @@ pub struct TxReq {
     chain_id: String,
     sender: String,
     receiver: String,
-    amount: u64,
+    /// Micro-BLEEP. Ledger width; range-checked when the transaction is admitted.
+    amount: u128,
     #[serde(default)]
-    fee: u64,
+    fee: u128,
     timestamp: u64,
     nonce: u64,
     #[serde(deserialize_with = "deserialize_tx_signature")]
@@ -738,7 +739,8 @@ struct TxStatusResp {
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct MintReq {
     address: String,
-    amount: u64,
+    /// Micro-BLEEP, ledger width.
+    amount: u128,
 }
 
 impl MintReq {
@@ -862,7 +864,9 @@ struct EvidenceResp {
 pub struct StakeRequest {
     #[allow(dead_code)]
     tx_type: String,
-    amount: u64,
+    /// Micro-BLEEP, ledger width; the signed payload ceiling is checked in
+    /// [`create_validator_stake_transaction`].
+    amount: u128,
     label: String,
     timestamp: u64,
     #[serde(default)]
@@ -924,6 +928,10 @@ fn create_validator_stake_transaction(
     let kyber_public_key = kyber_public_key.to_vec();
     let account = bleep_crypto::tx_signer::derive_account_address(&signing_public_key);
     let fee = bleep_core::transaction::MIN_TRANSACTION_FEE;
+    // The signed stake payload commits to u64 money, so refuse what it cannot
+    // represent instead of truncating the stake.
+    let stake_amount = bleep_core::transaction::payload_money("stake amount", req.amount)
+        .map_err(|error| (warp::http::StatusCode::BAD_REQUEST, error.to_string()))?;
     let request_hash = bleep_crypto::tx_signer::validator_stake_payload_v2(
         chain_id,
         &account,
@@ -932,7 +940,7 @@ fn create_validator_stake_transaction(
             kyber_public_key: &kyber_public_key,
             vrf_public_key: &vrf_public_key,
         },
-        req.amount,
+        stake_amount,
         fee,
         req.timestamp,
         nonce,
@@ -957,7 +965,8 @@ fn create_validator_stake_transaction(
         sender: account,
         receiver,
         amount: req.amount,
-        fee,
+        // The signed stake payload commits to the u64 fee above.
+        fee: u128::from(fee),
         timestamp: req.timestamp,
         nonce,
         signature,
@@ -1381,7 +1390,146 @@ pub fn shard_routes(
     list.or(detail).or(two_pc)
 }
 
+/// Build the complete JSON-RPC router for `rpc`, applying cross-origin policy.
+///
+/// Cross-origin access is disabled unless `BLEEP_RPC_ALLOWED_ORIGINS` names the
+/// browser origins that may call this node (comma separated, or `*`). Without it
+/// only the node's own origin — the bundled explorer/dashboard — can drive the
+/// API, which is the safe default for a node that has no TLS or auth proxy of
+/// its own in front.
 pub fn rpc_routes_with_state(
+    rpc: RpcState,
+) -> warp::filters::BoxedFilter<(Box<dyn warp::Reply + Send>,)> {
+    let core = rpc_core_routes(rpc)
+        .map(|reply| Box::new(reply) as Box<dyn warp::Reply + Send>)
+        .boxed();
+
+    match rpc_cors_policy_from_env() {
+        CorsPolicy::Disabled => core,
+        CorsPolicy::AnyOrigin => core
+            .with(
+                warp::cors()
+                    .allow_methods(vec!["GET", "POST", "OPTIONS"])
+                    .allow_headers(vec!["authorization", "content-type"])
+                    .max_age(600u32)
+                    .allow_any_origin()
+                    .build(),
+            )
+            .map(|reply| Box::new(reply) as Box<dyn warp::Reply + Send>)
+            .boxed(),
+        CorsPolicy::Origins(origins) => core
+            .with(
+                warp::cors()
+                    .allow_methods(vec!["GET", "POST", "OPTIONS"])
+                    .allow_headers(vec!["authorization", "content-type"])
+                    .max_age(600u32)
+                    .allow_origins(origins.iter().map(String::as_str))
+                    .build(),
+            )
+            .map(|reply| Box::new(reply) as Box<dyn warp::Reply + Send>)
+            .boxed(),
+    }
+}
+
+/// Listen address used when `BLEEP_RPC_LISTEN_ADDR` is unset.
+///
+/// Loopback on purpose: the JSON-RPC server has no transport security of its own,
+/// so exposing it is an explicit operator decision, not a default.
+pub const DEFAULT_RPC_LISTEN_ADDR: &str = "127.0.0.1:8545";
+
+/// Set to `1` to accept a non-loopback listen address.
+pub const ALLOW_PUBLIC_BIND_ENV: &str = "BLEEP_RPC_ALLOW_PUBLIC_BIND";
+
+/// Refuse a non-loopback RPC bind unless the operator opted in.
+///
+/// Returns the message to show when the address is refused; the caller decides how
+/// to abort. Shared by the node binary and the standalone `bleep-rpc` server so the
+/// two cannot enforce different rules.
+pub fn enforce_rpc_bind_policy(addr: std::net::SocketAddr) -> Result<(), String> {
+    let opted_in = std::env::var(ALLOW_PUBLIC_BIND_ENV)
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false);
+    enforce_rpc_bind_policy_with(addr, opted_in)
+}
+
+/// Policy decision with the opt-in passed in, so it is testable without touching
+/// the process environment (which other tests read concurrently).
+fn enforce_rpc_bind_policy_with(addr: std::net::SocketAddr, opted_in: bool) -> Result<(), String> {
+    if addr.ip().is_loopback() {
+        return Ok(());
+    }
+    if opted_in {
+        log::warn!(
+            "RPC listening on the non-loopback address {addr} because {ALLOW_PUBLIC_BIND_ENV}=1. \
+             Bearer tokens and JSON-RPC traffic are unencrypted: terminate TLS in front of this \
+             port and firewall it."
+        );
+        return Ok(());
+    }
+    Err(format!(
+        "BLEEP_RPC_LISTEN_ADDR={addr} is not loopback. The JSON-RPC server has no TLS of its \
+         own; bind {DEFAULT_RPC_LISTEN_ADDR} and put an authenticated TLS reverse proxy in front \
+         of it, or set {ALLOW_PUBLIC_BIND_ENV}=1 to accept the risk explicitly."
+    ))
+}
+
+/// CORS policy resolved from `BLEEP_RPC_ALLOWED_ORIGINS`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CorsPolicy {
+    /// No CORS layer: same-origin callers only.
+    Disabled,
+    /// Any origin is allowed (unsafe; requires an explicit `*`).
+    AnyOrigin,
+    /// Exactly these origins are allowed.
+    Origins(Vec<String>),
+}
+
+const CORS_ORIGINS_ENV: &str = "BLEEP_RPC_ALLOWED_ORIGINS";
+
+/// Parse the allow-list. Unset/empty means no cross-origin access at all.
+fn rpc_cors_policy_from_env() -> CorsPolicy {
+    parse_cors_policy(&std::env::var(CORS_ORIGINS_ENV).unwrap_or_default())
+}
+
+fn parse_cors_policy(raw: &str) -> CorsPolicy {
+    let mut origins: Vec<String> = Vec::new();
+    for candidate in raw.split(',') {
+        let origin = candidate.trim();
+        if origin.is_empty() {
+            continue;
+        }
+        if origin == "*" {
+            return CorsPolicy::AnyOrigin;
+        }
+        // Validate here: `allow_origins` panics on malformed input, and a typo
+        // in configuration must never be able to take the node down.
+        let has_scheme = origin.starts_with("http://") || origin.starts_with("https://");
+        let has_host = origin
+            .splitn(2, "://")
+            .nth(1)
+            .map(|rest| !rest.trim_matches('/').is_empty())
+            .unwrap_or(false);
+        if !has_scheme || !has_host {
+            log::error!(
+                "Ignoring invalid {CORS_ORIGINS_ENV} entry '{origin}': expected scheme://host[:port]"
+            );
+            continue;
+        }
+        origins.push(origin.to_string());
+    }
+    if origins.is_empty() {
+        CorsPolicy::Disabled
+    } else {
+        CorsPolicy::Origins(origins)
+    }
+}
+
+fn rpc_core_routes(
     rpc: RpcState,
 ) -> impl Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone {
     // Arc-wrap the whole RpcState for Sprint 7 handler closures
@@ -2272,8 +2420,7 @@ fn transaction_routes(
                 }
             };
 
-            let amount_u128 = req.amount as u128;
-            let mint_result = state_mgr.lock().mint(&req.address, amount_u128);
+            let mint_result = state_mgr.lock().mint(&req.address, req.amount);
 
             match mint_result {
                 Ok(new_balance) => Ok(warp::reply::with_status(
@@ -2702,7 +2849,7 @@ fn validator_routes(
                             req.timestamp,
                         ),
                         status: "pending".into(),
-                        stake: u128::from(req.amount),
+                        stake: req.amount,
                     }),
                     warp::http::StatusCode::ACCEPTED,
                 ))
@@ -3154,6 +3301,28 @@ fn auth_filter_with_permission(
         )
 }
 
+/// Chain IDs whose node must never expose faucet or public-mint endpoints.
+///
+/// These chains are identified by genesis configuration, which is stronger than
+/// the `BLEEP_NETWORK_MODE` environment string: an operator typo in an env var
+/// must not be able to turn on free issuance for a production ledger.
+/// Kept in sync with `config/mainnet_config.json` by
+/// `production_chain_id_list_matches_config`.
+const PRODUCTION_CHAIN_IDS: &[&str] = &["BLEEP-Mainnet"];
+
+fn configured_chain_id() -> String {
+    std::env::var("BLEEP_CHAIN_ID").unwrap_or_default()
+}
+
+/// True when this node runs a production chain, whatever the mode string says.
+fn is_production_chain(chain_id: &str) -> bool {
+    let candidate = chain_id.trim();
+    !candidate.is_empty()
+        && PRODUCTION_CHAIN_IDS
+            .iter()
+            .any(|production| production.eq_ignore_ascii_case(candidate))
+}
+
 fn public_native_mint_enabled() -> bool {
     let network_mode = std::env::var("BLEEP_NETWORK_MODE").unwrap_or_default();
     let explicitly_enabled = std::env::var("BLEEP_ENABLE_PUBLIC_MINT")
@@ -3162,6 +3331,7 @@ fn public_native_mint_enabled() -> bool {
         .to_ascii_lowercase();
 
     is_dev_or_test_network(&network_mode)
+        && !is_production_chain(&configured_chain_id())
         && matches!(explicitly_enabled.as_str(), "1" | "true" | "yes" | "on")
 }
 
@@ -3178,7 +3348,7 @@ fn faucet_enabled_for(enabled: &str, network_mode: &str) -> bool {
 fn faucet_enabled() -> bool {
     let enabled = std::env::var("BLEEP_FAUCET_ENABLED").unwrap_or_default();
     let network_mode = std::env::var("BLEEP_NETWORK_MODE").unwrap_or_default();
-    faucet_enabled_for(&enabled, &network_mode)
+    faucet_enabled_for(&enabled, &network_mode) && !is_production_chain(&configured_chain_id())
 }
 
 // ── GET /rpc/economics/supply ─────────────────────────────────────────────────

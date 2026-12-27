@@ -1,8 +1,15 @@
 # BLEEP Architecture
 
-**Version:** 1.0
+**Version:** 1.1
 
 This document provides the definitive top-level architectural reference for the BLEEP V1 codebase. For a narrative introduction, see the [root README](../README.md#architecture). For component-level details, see each crate's `README.md`.
+
+> **Canonical filename.** This document was `docs/architecture.md` and the
+> cross-chain map was `docs/ARCHITECTURE.md`. Two paths differing only in case
+> cannot coexist on macOS or Windows checkouts, so each document now has its own
+> name: this file is the codebase architecture, and
+> [`bleep-connect-architecture.md`](bleep-connect-architecture.md) is the BLEEP
+> Connect layer map. Content was renamed, not merged.
 
 ---
 
@@ -193,7 +200,8 @@ The `AdvancedFaultDetector` runs continuously. On anomaly detection, `SelfHealin
 
 | Binary | Path | Purpose |
 |--------|------|---------|
-| `bleep` | `src/bin/main.rs` | Full node (default) |
+| `bleep` | `src/bin/main.rs` | Full node (default) — thin entry point over the `bleep_node` library |
+| `bleep_node` (library) | `src/lib.rs` → `src/node/mod.rs` | Node wiring, configuration and supervision; `cargo test -p bleep-root --lib` runs its unit tests |
 | `bleep-executor` | `src/bin/executor.rs` | Layer 4 cross-chain intent executor |
 | `bleep_admin` | `src/bin/bleep_admin.rs` | Admin CLI |
 | `bleep-rpc` (standalone) | `crates/bleep-rpc/src/bin/rpc.rs` | Standalone RPC server |
@@ -245,6 +253,7 @@ Each module is versioned and replaceable:
 
 ## 📚 Related Documentation
 
+- [BLEEP Connect architecture map](bleep-connect-architecture.md)
 - [BLEEP VM & Execution Model](../crates/bleep-vm/README.md)
 - [Governance & Self-Amendment](../crates/bleep-governance/README.md)
 - [Tokenomics Overview](05-economics-governance/tokenomics.md)
@@ -316,3 +325,33 @@ block.zk_proof (non-empty blocks):
 ```
 
 `Block::verify_zkp()` dispatches on the `EXTSTARK1` prefix. Legacy `STARK_V1` and Fiat-Shamir proofs are still accepted for backward compatibility.
+
+### Signer commitment (`sk_seed_hash`)
+
+The field name is a protocol-v5 holdover. Protocol 5 filled it with
+`SHA3-256("bleep_sk_seed_hash_v1" ‖ SHA3-256(secret_key))`, which no verifier
+could check, so it attested nothing. From protocol version 6 the value is
+`SHA3-256("bleep_sk_seed_hash_v1" ‖ validator_pk_hash)` — see
+`bleep_zkp::batch_sig_prover::signer_key_commitment` — and
+`Block::verify_zkp()` rejects any proof at
+`SK_SEED_BINDING_PROTOCOL_VERSION` (6) or later whose commitment does not match
+the block signer. Blocks at protocol 5 and earlier stay verifiable so historical
+chains still load.
+
+### Shard state projection
+
+`bleep-state`'s shard path (`state_storage.rs`, `shard_manager.rs`) is a
+**projection** of one shard's accounts, not the full `StateManager`. It carries
+`u128` micro-BLEEP balances (8 decimals, matching `tokenomics.decimals`),
+applies `ShardTransfer` values with typed `StateUpdateError` failures rather than
+panics, stages updates on a clone so a rejected transfer leaves state untouched,
+and commits fees by burning them. Shard snapshots are versioned with the
+`BLEEPSH1` magic; **version 2** is the current format and version 1 snapshots are
+rejected rather than misread.
+
+### Retired code
+
+Unreachable source files live in [`archive/`](../archive/README.md), never inside
+`crates/`. `scripts/check_no_orphan_sources.sh` fails CI if a `.rs` file under
+`crates/*/src/` is unreachable from its crate's module tree, because such files
+rot silently — three of them had stopped parsing before the gate existed.

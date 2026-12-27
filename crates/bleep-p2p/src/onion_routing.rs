@@ -11,7 +11,7 @@ use tracing::info;
 
 use crate::ai_security::PeerScoring;
 use crate::error::{P2PError, P2PResult};
-use crate::message_protocol::MessageProtocol;
+use crate::message_protocol::{MessageProtocol, MAX_WIRE_MESSAGE_BYTES};
 use crate::peer_manager::PeerManager;
 use crate::quantum_crypto::{aes_gcm_decrypt, aes_gcm_encrypt, derive_key};
 use crate::types::{MessageType, NodeId, RoutePath, SecureMessage};
@@ -222,7 +222,7 @@ impl OnionRouter {
     ) -> P2PResult<(Vec<u8>, Option<NodeId>)> {
         let layer: OnionLayer = bincode::serde::decode_from_slice(
             layer_bytes,
-            bincode::config::standard().with_limit::<{ 64 * 1024 * 1024 }>(),
+            bincode::config::standard().with_limit::<MAX_WIRE_MESSAGE_BYTES>(),
         )
         .map(|(v, _)| v)
         .map_err(|e| P2PError::Serialization(e.to_string()))?;
@@ -391,7 +391,7 @@ mod tests {
         // The decrypted outer contains the inner OnionLayer serialised
         let inner_layer: OnionLayer = bincode::serde::decode_from_slice(
             &decrypted_outer,
-            bincode::config::standard().with_limit::<{ 64 * 1024 * 1024 }>(),
+            bincode::config::standard().with_limit::<MAX_WIRE_MESSAGE_BYTES>(),
         )
         .map(|(v, _)| v)
         .unwrap();

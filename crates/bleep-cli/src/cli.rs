@@ -373,8 +373,10 @@ async fn run(cmd: Commands) -> Result<()> {
                     chain_id,
                     sender: sender.clone(),
                     receiver: to.clone(),
-                    amount,
-                    fee: bleep_core::transaction::MIN_TRANSACTION_FEE,
+                    // The clap argument is u64 because the signed payload cannot
+                    // commit to more; the ledger field is u128.
+                    amount: u128::from(amount),
+                    fee: u128::from(bleep_core::transaction::MIN_TRANSACTION_FEE),
                     timestamp: ts,
                     nonce,
                     signature: sig.clone(), // Wire format: pk(64) || detached signature

@@ -111,7 +111,7 @@ When startup succeeds, you should see log output similar to:
 ```
 INFO  bleep_consensus::orchestrator > Consensus orchestrator initialized in mode: PoS
 INFO  bleep_p2p::p2p_node           > P2P node listening on /ip4/127.0.0.1/tcp/7700
-INFO  bleep_rpc                     > RPC server listening on 0.0.0.0:8545
+INFO  bleep_rpc                     > RPC server listening on 127.0.0.1:8545
 INFO  bleep_consensus::block_producer > Block producer started. Interval: 500ms
 ```
 
@@ -210,4 +210,4 @@ cargo test -p bleep-state
 
 ---
 
-*See also: [BUILDING.md](../../BUILDING.md) | [Architecture Overview](../architecture.md) | [Glossary](../glossary.md)*
+*See also: [BUILDING.md](../../BUILDING.md) | [Architecture Overview](../codebase-architecture.md) | [Glossary](../glossary.md)*

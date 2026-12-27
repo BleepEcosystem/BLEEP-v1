@@ -65,6 +65,22 @@ pub struct ShardCongestion {
     pub avg_tx_size_bytes: u32,
 }
 
+/// Utilization (basis points) above which congestion pricing starts.
+pub const TARGET_UTILIZATION_BPS: u64 = 5_000;
+
+/// 1.0x expressed in per-mille.
+pub const MULTIPLIER_ONE_PER_MILLE: u64 = 1_000;
+
+/// Hard ceiling of the congestion curve (100x).
+pub const MAX_CONGESTION_MULTIPLIER_PER_MILLE: u64 = 100_000;
+
+/// Q32 fractional bits used by the fixed-point congestion curve.
+const FIXED_POINT_SHIFT: u32 = 32;
+
+/// `round(10^(1/2500) * 2^32)`: the per-basis-point multiplier, precomputed so
+/// the curve needs no floating point at runtime.
+const CONGESTION_RATIO_Q32: u128 = 4_298_924_929;
+
 impl ShardCongestion {
     pub fn validate(&self) -> Result<(), FeeMarketError> {
         if self.utilization_bps > 10000 {
@@ -75,18 +91,33 @@ impl ShardCongestion {
         Ok(())
     }
 
-    /// Calculate congestion multiplier (0.1x to 100x)
+    /// Congestion multiplier in per-mille: 1_000 = 1.0x, capped at 100_000 (100x).
+    ///
+    /// The curve is exponential in utilization: every basis point above the 50%
+    /// target multiplies by 10^(1/2500), so it reaches 10x at 75% and 100x at
+    /// 100%. The computation is **integer-only on purpose**: validators must
+    /// derive byte-identical fees, and `f64::powf` is a platform libm call whose
+    /// last bits are not guaranteed to agree across targets (x86-64 vs aarch64 vs
+    /// musl). Fixed point over `u128` gives the same answer everywhere.
     pub fn congestion_multiplier(&self) -> u64 {
-        // Base multiplier: 1x at 0% utilization, exponential above 50%
-        let util = self.utilization_bps as u64;
-        if util < 5000 {
-            1000 // 1.0x
-        } else {
-            // Exponential: e^(2*ln(10)*(utilization-50%)/50%) ≈ 10^(2*(util-50)/50)
-            let excess = util - 5000;
-            let exponent = (excess as f64) / 2500.0;
-            (10f64.powf(exponent) * 1000.0) as u64
+        // 1_000 per-mille (1.0x) at or below the target utilization. Utilization
+        // is clamped first: the curve is capped at 100x anyway, and an unvalidated
+        // value above 10_000 would otherwise drive the fixed-point accumulator past
+        // `u128` (with `overflow-checks` on in release, that is a panic, not a
+        // wrap).
+        let util = (self.utilization_bps as u64).min(10_000);
+        if util <= TARGET_UTILIZATION_BPS {
+            return MULTIPLIER_ONE_PER_MILLE;
         }
+        let excess = util - TARGET_UTILIZATION_BPS;
+        let mut q: u128 = (MULTIPLIER_ONE_PER_MILLE as u128) << FIXED_POINT_SHIFT;
+        for _ in 0..excess {
+            q = (q * CONGESTION_RATIO_Q32) >> FIXED_POINT_SHIFT;
+        }
+        // Round to nearest rather than truncating, so the documented 10x/100x
+        // points land exactly on 10_000 and 100_000.
+        let per_mille = ((q + (1u128 << (FIXED_POINT_SHIFT - 1))) >> FIXED_POINT_SHIFT) as u64;
+        per_mille.min(MAX_CONGESTION_MULTIPLIER_PER_MILLE)
     }
 }
 
@@ -294,6 +325,51 @@ mod tests {
         let market = FeeMarket::genesis();
         assert!(market.base_fee_params.validate().is_ok());
         assert_eq!(market.resource_costs.len(), 5);
+    }
+
+    fn congestion(utilization_bps: u16) -> ShardCongestion {
+        ShardCongestion {
+            shard_id: 0,
+            utilization_bps,
+            pending_txns: 0,
+            avg_tx_size_bytes: 128,
+        }
+    }
+
+    #[test]
+    fn congestion_multiplier_is_integer_deterministic_and_monotone() {
+        // Pinned values come from the fixed-point arithmetic itself, so the curve
+        // cannot silently drift with a libm change.
+        assert_eq!(congestion(0).congestion_multiplier(), 1_000);
+        assert_eq!(
+            congestion(TARGET_UTILIZATION_BPS as u16).congestion_multiplier(),
+            1_000
+        );
+        assert_eq!(congestion(7_500).congestion_multiplier(), 10_000); // 10x
+        assert_eq!(congestion(10_000).congestion_multiplier(), 100_000); // 100x cap
+
+        let mut previous = 0u64;
+        for bps in (5_000u16..=10_000).step_by(25) {
+            let current = congestion(bps).congestion_multiplier();
+            assert!(
+                current >= previous,
+                "congestion multiplier must be non-decreasing at {bps} bps"
+            );
+            assert!(current <= MAX_CONGESTION_MULTIPLIER_PER_MILLE);
+            previous = current;
+        }
+    }
+
+    #[test]
+    fn congestion_multiplier_saturates_instead_of_overflowing() {
+        // `validate()` rejects these, but the multiplier is public and must never
+        // panic or wrap on an unvalidated value.
+        for bps in [10_001u16, 30_000, u16::MAX] {
+            assert_eq!(
+                congestion(bps).congestion_multiplier(),
+                MAX_CONGESTION_MULTIPLIER_PER_MILLE
+            );
+        }
     }
 
     #[test]

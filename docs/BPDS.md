@@ -78,7 +78,8 @@ BLEEP-v1/
 │   │   └── use-cases.md
 │   ├── 02-protocol/
 │   │   ├── protocol-overview.md
-│   │   ├── architecture.md
+│   │   ├── codebase-architecture.md
+│   │   ├── bleep-connect-architecture.md
 │   │   ├── consensus.md
 │   │   ├── execution-engine.md
 │   │   ├── state-management.md
