@@ -922,7 +922,7 @@ impl BlockProducer {
             pending = block
                 .transactions
                 .iter()
-                .map(|tx| bleep_core::transaction::from_block_transaction(tx))
+                .map(bleep_core::transaction::from_block_transaction)
                 .collect();
             tx_count = pending.len();
         };

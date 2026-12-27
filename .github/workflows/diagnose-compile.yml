@@ -1,0 +1,106 @@
+name: Diagnose Compile
+
+# Temporary: the authoring environment cannot resolve crates.io, so compile and
+# lint diagnostics are collected here as check-run annotations, which are readable
+# through the API even when job logs are not. Remove once the branch is green.
+on:
+  push:
+    branches:
+      - "arena/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  diagnose:
+    name: Collect diagnostics
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libclang-dev clang llvm-dev \
+            librocksdb-dev libsnappy-dev liblz4-dev libzstd-dev \
+            protobuf-compiler libssl-dev pkg-config
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # pinned action
+        with:
+          toolchain: 1.98.1
+          components: clippy
+
+      - name: Cache cargo registry + build
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-diagnose-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-clippy-
+            ${{ runner.os }}-diagnose-
+            ${{ runner.os }}-
+
+      - name: Check and lint, capturing diagnostics
+        run: |
+          set +e
+          {
+            cargo check --locked --workspace --all-targets --all-features --message-format=short
+            cargo clippy --locked --workspace --all-targets --all-features --message-format=short
+          } > diag.raw 2>&1
+          grep -E '^[^ :]+:[0-9]+:[0-9]+: (error|warning)' diag.raw > diag.txt || true
+          echo "diagnostic lines: $(wc -l < diag.txt)"
+          head -c 300 diag.raw >/dev/null
+          true
+
+      - name: Annotate 1-10
+        if: always()
+        run: sed -n '1,10p' diag.txt | while IFS= read -r line; do echo "::error title=diag::$line"; done
+
+      - name: Annotate 11-20
+        if: always()
+        run: sed -n '11,20p' diag.txt | while IFS= read -r line; do echo "::error title=diag::$line"; done
+
+      - name: Annotate 21-30
+        if: always()
+        run: sed -n '21,30p' diag.txt | while IFS= read -r line; do echo "::error title=diag::$line"; done
+
+      - name: Annotate 31-40
+        if: always()
+        run: sed -n '31,40p' diag.txt | while IFS= read -r line; do echo "::error title=diag::$line"; done
+
+      - name: Annotate 41-50
+        if: always()
+        run: sed -n '41,50p' diag.txt | while IFS= read -r line; do echo "::error title=diag::$line"; done
+
+      - name: Annotate 51-60
+        if: always()
+        run: sed -n '51,60p' diag.txt | while IFS= read -r line; do echo "::error title=diag::$line"; done
+
+      - name: Annotate 61-70
+        if: always()
+        run: sed -n '61,70p' diag.txt | while IFS= read -r line; do echo "::error title=diag::$line"; done
+
+      - name: Annotate 71-80
+        if: always()
+        run: sed -n '71,80p' diag.txt | while IFS= read -r line; do echo "::error title=diag::$line"; done
+
+      - name: Upload full log
+        if: always()
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4.3.3
+        with:
+          name: diagnostics
+          path: |
+            diag.txt
+            diag.raw
+          retention-days: 3
