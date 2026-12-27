@@ -1,12 +1,15 @@
 name: Diagnose Compile
 
-# Temporary: the authoring environment cannot resolve crates.io, so compile and
-# lint diagnostics are collected here as check-run annotations, which are readable
-# through the API even when job logs are not. Remove once the branch is green.
+# Collect compile and lint diagnostics as check-run annotations.
+#
+# Annotations are readable through the API even when job logs are not, which makes
+# this the only way to see rustc output from a sandbox without log access. It is
+# manual-only on purpose: CI already type-checks and lints every push, so this
+# must not run on its own.
+#
+#   gh workflow run "Diagnose Compile"
+#   gh api repos/<owner>/<repo>/check-runs/<job-id>/annotations
 on:
-  push:
-    branches:
-      - "arena/**"
   workflow_dispatch:
 
 permissions:
