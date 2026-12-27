@@ -1111,16 +1111,10 @@ impl BlockProducer {
                         }
                     }
                 }
-                let block_tx = Transaction {
-                    version: zt.version,
-                    chain_id: zt.chain_id.clone(),
-                    sender: zt.sender.clone(),
-                    receiver: zt.receiver.clone(),
-                    amount: zt.amount,
-                    fee: zt.fee,
-                    timestamp: zt.timestamp,
-                    nonce: zt.nonce,
-                    signature: zt.signature.clone(),
+                let Some(block_tx) = Transaction::from_ledger(zt) else {
+                    // Money that does not fit the block body cannot be committed.
+                    failed_tx_ids.insert(Self::canonical_tx_id(zt));
+                    continue;
                 };
                 let is_stake_transaction =
                     match bleep_core::transaction::parse_validator_stake_receiver(&zt.receiver) {
