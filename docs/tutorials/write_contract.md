@@ -300,4 +300,4 @@ Before deploying to testnet or mainnet:
 
 ---
 
-*See also: [Build a Node](build_node.md) | [Architecture Overview](../architecture.md) | [Glossary](../glossary.md)*
+*See also: [Build a Node](build_node.md) | [Architecture Overview](../codebase-architecture.md) | [Glossary](../glossary.md)*

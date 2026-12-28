@@ -19,7 +19,7 @@ This is a Draft architectural index. The repository contains overlapping archite
 
 ## Existing architecture material
 
-- [General architecture narrative](../architecture.md)
+- [General architecture narrative](../codebase-architecture.md)
 - [BLEEP Connect overview](../04-interoperability/bleep-connect.md)
 - [Crate-level READMEs](../../crates/)
 

@@ -7,7 +7,7 @@ category: Capability Register
 owner: unassigned
 reviewers: []
 created: 2026-12-19
-last_updated: 2026-12-19
+last_updated: 2026-12-27
 implementation_status: In Progress
 ---
 
@@ -16,7 +16,7 @@ implementation_status: In Progress
 ## Assessment basis
 
 - **Source commit:** `429ebd483ce796d2033f1c8a19ca214df4b38b3a`.
-- **Last source review:** 2026-12-19.
+- **Last source review:** 2026-12-27 (rows added for the repository-audit remediation; the original 2026-12-19 review is unchanged).
 - **Working-tree caveat:** pre-existing uncommitted changes were present and preserved. This register is a documentation audit, not a clean-build or security certification.
 - **Status meaning:** “Implemented” means a source path was mapped during this review. It does not mean tested, audited, deployed, or production-ready. Test evidence is listed separately and was not rerun for this documentation-only change.
 
@@ -24,6 +24,11 @@ implementation_status: In Progress
 
 | Capability | Status | Source | Specification | Tests / evidence | Limitations | Owner | Last verified |
 |---|---|---|---|---|---|---|---|
+| RPC exposure controls (loopback default, public-bind opt-in, CORS allow-list, chain-gated faucet/mint) | Implemented | `src/node/mod.rs` (`enforce_rpc_bind_policy`), `crates/bleep-rpc/src/lib.rs` (`parse_cors_policy`, `is_production_chain`) | [Environment reference](07-operations/environment-reference.md) | Unit tests for the policy parsers and the production-chain gate (`crates/bleep-rpc/src/tests_sprint8.rs`); not rerun for this register | A node behind a TLS proxy still needs operator-supplied authentication; the register does not certify deployments | Unassigned | 2026-12-27 |
+| Block acceptance invariants (timestamp drift, duplicate transaction hashes, body size cap, height continuity, parent monotonicity) | Implemented | `crates/bleep-core/src/block_validation.rs`, `blockchain.rs` | [Consensus](02-protocol/consensus.md) | Unit tests in `block_validation.rs` and `mod height_continuity_tests`; not rerun for this register | Rules are enforced on the local validation pipeline only; a peer running an older build will disagree and be rejected | Unassigned | 2026-12-27 |
+| Extended-proof signer binding (`sk_seed_hash` derived from the validator public key, verified by `Block::verify_zkp`) | Implemented | `crates/bleep-zkp/src/batch_sig_prover.rs`, `crates/bleep-core/src/block.rs` | [Architecture](codebase-architecture.md) | `signer_key_commitment` and tamper tests in `batch_sig_prover.rs`; not rerun | Protocol 5 blocks keep the old, unverifiable commitment so historical chains still load | Unassigned | 2026-12-27 |
+| Shard state projection (typed `ShardTransfer`, `u128` micro-BLEEP, staged commits, snapshot v2) | Partially Implemented | `crates/bleep-state/src/state_storage.rs`, `shard_manager.rs`, `ai.rs` | [State management](02-protocol/state-management.md) | Crate unit tests for transfers, overflow, root stability and the anomaly detector; not rerun | The projection is not the full `StateManager`; snapshot v1 files are rejected rather than migrated | Unassigned | 2026-12-27 |
+| Orphan-source gate and `archive/` retirement policy | Implemented | `scripts/check_no_orphan_sources.sh`, `archive/README.md` | [Architecture](codebase-architecture.md) | Gate self-tests in `scripts/tests/test_gates.sh`, run in CI | The gate proves reachability from a module root, not that the reachable code is correct | Unassigned | 2026-12-27 |
 | Cargo workspace and pinned Rust toolchain | Implemented | `Cargo.toml`, `rust-toolchain.toml` | [Build guide](08-developers/build-from-source.md) | Source inspection; existing CI definitions in `.github/workflows/` | Pre-existing working-tree changes were not rebuilt | Unassigned | 2026-12-19 |
 | PBFT and PoS consensus modules | Partially Implemented | `crates/bleep-consensus/src/pbft_engine.rs`, `pos_engine.rs`, `finality.rs` | [Consensus](02-protocol/consensus.md) | Source modules and historical local-run notes in `benchmark.md`; not rerun | Public-network finality and sustained operation are not established | Unassigned | 2026-12-19 |
 | Sparse Merkle state and RocksDB persistence | Implemented | `crates/bleep-state/src/state_merkle.rs`, `state_storage.rs`, `state_manager.rs` | [State management](02-protocol/state-management.md) | Source inspection; existing crate tests identified but not rerun | Migration and recovery behavior require operational validation | Unassigned | 2026-12-19 |

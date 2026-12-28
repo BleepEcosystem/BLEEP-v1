@@ -7,11 +7,20 @@ category: Documentation Audit
 owner: unassigned
 reviewers: []
 created: 2026-12-19
-last_updated: 2026-12-19
+last_updated: 2026-12-27
 implementation_status: In Progress
 ---
 
 # BLEEP Documentation Audit and Disposition Register
+
+> **Post-audit reconciliation (2026-12-27).** This register is a dated record of the
+> 2026-12-19 working tree and is not rewritten when later changes move files. Two
+> entries have since been resolved: `docs/ARCHITECTURE.md` was renamed to
+> `docs/bleep-connect-architecture.md` and `docs/architecture.md` to
+> `docs/codebase-architecture.md` (the duplicate-name finding is closed, both
+> documents are now tracked, and every inbound link is repaired — verified by
+> `tools/docs/check_docs.py`). `docs/SECURITY.md` is tracked as well. Rows below
+> that name the old paths describe the audit snapshot; read them as history.
 
 ## Audit basis
 

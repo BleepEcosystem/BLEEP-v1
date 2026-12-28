@@ -29,7 +29,7 @@ pub use errors::{AuthError, AuthResult};
 pub use identity::{DappIdentity, IdentityKind, IdentityRegistry, NodeIdentity};
 pub use rate_limiter::{RateLimitConfig, RateLimiter};
 pub use rbac::{AccessDecision, Permission, RbacEngine, Role};
-pub use session::{SessionClaims, SessionManager, SessionToken};
+pub use session::{SessionClaims, SessionManager, SessionToken, TokenBinding};
 pub use validator_binding::{ValidatorBinding, ValidatorBindingProof, ValidatorBindingRegistry};
 
 use dashmap::DashMap;
@@ -74,10 +74,19 @@ pub fn admin_login_signing_payload(challenge: &str) -> Vec<u8> {
 }
 
 impl AuthService {
+    /// Build the service with issuer-bound sessions (release-1 default).
     pub fn new(jwt_secret: Vec<u8>) -> AuthResult<Self> {
+        Self::new_with_binding(jwt_secret, TokenBinding::IssuerBound)
+    }
+
+    /// Build the service with an explicit session token-binding policy.
+    ///
+    /// Use [`TokenBinding::Portable`] only for multi-node deployments where one
+    /// authority issues sessions and the others verify them.
+    pub fn new_with_binding(jwt_secret: Vec<u8>, binding: TokenBinding) -> AuthResult<Self> {
         Ok(Self {
             credentials: Arc::new(RwLock::new(CredentialStore::new())),
-            sessions: Arc::new(SessionManager::new(jwt_secret)?),
+            sessions: Arc::new(SessionManager::new_with_binding(jwt_secret, binding)?),
             rbac: Arc::new(RbacEngine::new()),
             identities: Arc::new(RwLock::new(IdentityRegistry::new())),
             validator_bindings: Arc::new(RwLock::new(ValidatorBindingRegistry::new())),

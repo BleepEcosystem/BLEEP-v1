@@ -370,3 +370,105 @@ fn prometheus_output_contains_keys() {
     let height = st.chain_height.load(std::sync::atomic::Ordering::Relaxed);
     assert_eq!(height, 42);
 }
+
+// ── Cross-origin policy ──────────────────────────────────────────────────────
+
+#[test]
+fn cors_is_disabled_when_unset_or_empty() {
+    assert_eq!(parse_cors_policy(""), CorsPolicy::Disabled);
+    assert_eq!(parse_cors_policy("   "), CorsPolicy::Disabled);
+    assert_eq!(parse_cors_policy(",,"), CorsPolicy::Disabled);
+}
+
+#[test]
+fn cors_allows_exactly_the_configured_origins() {
+    assert_eq!(
+        parse_cors_policy("https://explorer.example.org, http://localhost:5173"),
+        CorsPolicy::Origins(vec![
+            "https://explorer.example.org".to_string(),
+            "http://localhost:5173".to_string(),
+        ])
+    );
+}
+
+#[test]
+fn cors_wildcard_is_explicit_only() {
+    assert_eq!(parse_cors_policy("*"), CorsPolicy::AnyOrigin);
+}
+
+#[test]
+fn cors_ignores_malformed_origins_instead_of_panicking() {
+    // A typo must never crash the node: the entry is dropped, not accepted.
+    assert_eq!(parse_cors_policy("example.org"), CorsPolicy::Disabled);
+    assert_eq!(
+        parse_cors_policy("ftp://example.org, https://ok.example.org"),
+        CorsPolicy::Origins(vec!["https://ok.example.org".to_string()])
+    );
+    assert_eq!(parse_cors_policy("https://"), CorsPolicy::Disabled);
+}
+
+// ── Production-chain issuance guards ─────────────────────────────────────────
+
+#[test]
+fn production_chain_ids_match_the_embedded_config() {
+    let raw = include_str!("../../../config/mainnet_config.json");
+    let parsed: serde_json::Value =
+        serde_json::from_str(raw).expect("mainnet config is valid JSON");
+    let chain_id = parsed["chain_id"].as_str().expect("chain_id present");
+    assert!(
+        PRODUCTION_CHAIN_IDS.contains(&chain_id),
+        "PRODUCTION_CHAIN_IDS must list {chain_id} from config/mainnet_config.json"
+    );
+}
+
+#[test]
+fn production_chain_detection_is_case_and_space_insensitive() {
+    assert!(is_production_chain("BLEEP-Mainnet"));
+    assert!(is_production_chain("  bleep-mainnet "));
+    assert!(!is_production_chain("BLEEP-Testnet"));
+    assert!(!is_production_chain(""));
+}
+
+#[test]
+fn faucet_flag_alone_cannot_override_a_production_chain() {
+    // `faucet_enabled_for` stays pure; the chain guard is applied by
+    // `faucet_enabled`, which is what the route consults.
+    assert!(faucet_enabled_for("true", "testnet"));
+    assert!(!faucet_enabled_for("true", "mainnet"));
+}
+
+// ── Bind policy ──────────────────────────────────────────────────────────────
+
+#[test]
+fn loopback_binds_are_always_allowed() {
+    for addr in ["127.0.0.1:8545", "[::1]:8545", "127.5.5.5:1"] {
+        let addr: std::net::SocketAddr = addr.parse().expect("valid socket address");
+        assert!(
+            enforce_rpc_bind_policy_with(addr, false).is_ok(),
+            "{addr} is loopback and must not need an opt-in"
+        );
+    }
+}
+
+#[test]
+fn public_binds_require_an_explicit_opt_in() {
+    let public: std::net::SocketAddr = "0.0.0.0:8545".parse().unwrap();
+    let error = enforce_rpc_bind_policy_with(public, false)
+        .expect_err("a public bind without opt-in must be refused");
+    assert!(
+        error.contains(ALLOW_PUBLIC_BIND_ENV),
+        "the error must name the variable"
+    );
+    assert!(
+        error.contains(DEFAULT_RPC_LISTEN_ADDR),
+        "the error must offer the safe default"
+    );
+    assert!(enforce_rpc_bind_policy_with(public, true).is_ok());
+}
+
+#[test]
+fn default_listen_address_is_loopback() {
+    let default: std::net::SocketAddr = DEFAULT_RPC_LISTEN_ADDR.parse().expect("parses");
+    assert!(default.ip().is_loopback());
+    assert_eq!(default.port(), 8545);
+}

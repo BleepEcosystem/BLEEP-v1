@@ -321,7 +321,10 @@ impl Default for AnomalyDetector {
 impl AnomalyDetector {
     pub fn new() -> Self {
         AnomalyDetector {
-            max_payload_bytes: 64 * 1024 * 1024, // 64 MiB temporary testnet gate
+            // A peer cannot legitimately send more than one frame, so the
+            // anomaly gate uses the wire limit rather than a permissive
+            // "temporary" budget 32× larger.
+            max_payload_bytes: crate::message_protocol::MAX_WIRE_MESSAGE_BYTES,
             max_hop_count: 64,
         }
     }
@@ -431,8 +434,11 @@ mod tests {
     #[test]
     fn test_anomaly_detector_oversized_payload() {
         let det = AnomalyDetector::new();
-        let big = vec![0u8; 64 * 1024 * 1024 + 1];
+        let big = vec![0u8; crate::message_protocol::MAX_WIRE_MESSAGE_BYTES + 1];
         assert!(det.check_message(&big, 1).is_some());
+        // Exactly at the wire limit is still allowed.
+        let at_limit = vec![0u8; crate::message_protocol::MAX_WIRE_MESSAGE_BYTES];
+        assert!(det.check_message(&at_limit, 1).is_none());
     }
 
     #[test]

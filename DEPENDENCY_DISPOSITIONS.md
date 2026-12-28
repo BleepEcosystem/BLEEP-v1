@@ -143,3 +143,25 @@ history (the removal commit is a single revertible changeset).
 
 Single commit reverting 32 `Cargo.toml` files + `Cargo.lock` restores
 the exact pre-PR-3 dependency set; no source file is involved.
+
+## Vendored patch: `proc-macro-error2`
+
+`Cargo.toml` carries `[patch.crates-io] proc-macro-error2 = { path = "vendor/proc-macro-error2" }`.
+The vendored tree keeps the upstream `LICENSE-APACHE`, `LICENSE-MIT`,
+`Cargo.toml.orig` and `CHANGELOG.md`, so the provenance and the licence terms of
+the patched crate are unchanged. The patch exists because the published
+`proc-macro-error2` no longer builds against the pinned toolchain; removing it
+means removing whatever depends on it (currently `clap`'s derive macros) and
+restoring upstream's version.
+
+## Refreshing the offline vendor bundle
+
+`cargo vendor` archives for network-restricted environments are produced by
+`.github/workflows/offline-vendor.yml`. That workflow is **manual-dispatch only**
+by design: it previously carried a `push` trigger bound to a retired agent
+branch, so it could never fire and silently looked maintained. Run it with
+"Run workflow" when `Cargo.lock` changes and an offline bundle is needed; the
+bundle is published to the `arena/offline-vendor` branch, not to this one.
+
+Nothing in the build reads that bundle: `make build` and CI resolve dependencies
+from the registry, and `vendor/` above contains only the single patch crate.

@@ -17,6 +17,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  # Runners have ~4 cores but limited RAM: linking the RocksDB-heavy binaries in
+  # parallel OOMs the box. Local work uses full parallelism (`make test`), which is
+  # why the Makefile does not pin this.
   CARGO_BUILD_JOBS: 1
   RUST_BACKTRACE: 1
   # 64 MiB stacks for libtest worker threads: the full suite nests deep
@@ -40,6 +43,23 @@ jobs:
             echo "FATAL: zeroize(skip) neutralizes ZeroizeOnDrop" >&2
             exit 1
           fi
+
+      # Unreachable sources are invisible to rustc but not to readers: they rot
+      # silently (three of them had stopped parsing). Retired code belongs in
+      # archive/, so this gate fails on any new orphan under crates/*/src/.
+      - name: Reject orphan sources
+        run: bash scripts/check_no_orphan_sources.sh
+
+      # Every mutating JSON-RPC route must carry an authorization filter; the
+      # four intentional public writes are listed with reasons in the script.
+      - name: Reject unauthenticated write routes
+        run: bash scripts/check_rpc_auth_coverage.sh
+
+      # The gates are regex-based, so they are only trustworthy if they are
+      # proven to fire. This runs every gate against known-bad and known-good
+      # fixtures.
+      - name: Self-test the repository gates
+        run: bash scripts/tests/test_gates.sh
 
   chaos-baseline:
     name: Complete Resilience Gate
@@ -259,9 +279,11 @@ jobs:
           }
 
       - name: Test three-validator state roots across five epochs
+        # The node's tests live in the `bleep_node` library since the node was
+        # extracted out of the binary; `--bin` would now match nothing.
         run: |
           set -o pipefail
-          cargo test --locked -p bleep-root --bin bleep committed_block_tests -- --nocapture \
+          cargo test --locked -p bleep-root --lib committed_block_tests -- --nocapture \
             2>&1 | tee smoke-epochs.txt || {
             echo "::error title=Committed block epochs test failed::failing tests below"
             sed 's/\x1b\[[0-9;]*m//g' smoke-epochs.txt > smoke-epochs.txt.clean
@@ -494,6 +516,9 @@ jobs:
       - invariants
       - stub-verifier-gate
       - pq-smoke
+      # Without this the resilience gate could fail while "CI Pass" stayed
+      # green, so the required check said nothing about it.
+      - chaos-baseline
     if: always()
     steps:
       - name: Check all jobs passed

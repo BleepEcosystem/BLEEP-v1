@@ -25,7 +25,6 @@
 //! };
 //!
 //! let blocks_per_epoch = 100u64;
-//! let sk_seed = [0x42u8; 32];
 //! let sigs = vec![vec![0u8; 49_856]; 4];
 //! let pub_inputs = ExtendedBlockPublicInputs {
 //!     block_index: 42,
@@ -44,7 +43,7 @@
 //!
 //! let prover = ParallelBatchSigProver::new(blocks_per_epoch, bleep_proof_options());
 //! let result = prover
-//!     .prove_block(pub_inputs, &sigs, &sk_seed)
+//!     .prove_block(pub_inputs, &sigs)
 //!     .expect("proof generation should succeed");
 //!
 //! // result.proof             → include in block header
@@ -152,13 +151,14 @@ impl ParallelBatchSigProver {
     /// * `raw_signatures`      — ordered slice of raw SPHINCS+ signature bytes,
     ///   each leaf of the signature commitment. The AIR does not verify these
     ///   signatures or constrain how the commitment root was derived.
-    /// * `sk_seed`             — seed used to populate a public metadata hash.
-    ///   The AIR does not prove knowledge of this seed or bind it to a key.
+    ///
+    /// The `sk_seed_hash` public input is derived from `pub_inputs.validator_pk_hash`
+    /// via [`signer_key_commitment`], so verifiers can check it. The AIR does not
+    /// prove knowledge of this seed or bind it to a key.
     pub fn prove_block(
         &self,
         mut pub_inputs: ExtendedBlockPublicInputs,
         raw_signatures: &[Vec<u8>],
-        sk_seed: &[u8; 32],
     ) -> Result<BatchProveResult, BatchProverError> {
         if raw_signatures.is_empty() {
             return Err(BatchProverError::EmptySignatureList);
@@ -198,7 +198,7 @@ impl ParallelBatchSigProver {
         // ── Step 1: compute the signature commitment outside the AIR. ─────
         let (sig_commitment_root, sig_hashes) = compute_commitment_parallel(raw_signatures);
         pub_inputs.sig_commitment_root = sig_commitment_root;
-        pub_inputs.sk_seed_hash = hash_sk_seed(sk_seed);
+        pub_inputs.sk_seed_hash = signer_key_commitment(&pub_inputs.validator_pk_hash);
 
         // ── Step 2: build the metadata trace ──────────────────────────────
         let trace = self.build_trace(&pub_inputs, &sig_hashes);
@@ -435,12 +435,22 @@ pub fn compute_commitment_parallel(raw_signatures: &[Vec<u8>]) -> ([u8; 32], Vec
     compute_sig_commitment(raw_signatures)
 }
 
-/// `SHA3-256(b"bleep_sk_seed_hash_v1" || sk_seed)` — public metadata only.
-/// The AIR does not prove knowledge of the seed or bind it to a validator key.
-fn hash_sk_seed(sk_seed: &[u8; 32]) -> [u8; 32] {
+/// `SHA3-256(b"bleep_sk_seed_hash_v1" || validator_pk_hash)`.
+///
+/// Populates the `sk_seed_hash` public input of the extended proof. The field
+/// keeps its protocol-v5 wire name and position, but its value is now derived
+/// from the validator **public** key hash, which the block verifier
+/// independently checks against the block's signer. That makes the commitment
+/// verifiable; a value derived from secret key material could not be checked by
+/// anyone and would therefore attest nothing.
+///
+/// Verifiers must treat a proof whose `sk_seed_hash` does not equal this
+/// commitment as invalid from protocol version
+/// `bleep_core::block::SK_SEED_BINDING_PROTOCOL_VERSION` onwards.
+pub fn signer_key_commitment(validator_pk_hash: &[u8; 32]) -> [u8; 32] {
     let mut h = Sha3_256::new();
     h.update(b"bleep_sk_seed_hash_v1");
-    h.update(sk_seed);
+    h.update(validator_pk_hash);
     h.finalize().into()
 }
 
@@ -471,7 +481,7 @@ mod tests {
             blocks_per_epoch: 100,
             merkle_root_hash: [0xAA; 32],
             validator_pk_hash: [0xBB; 32],
-            sk_seed_hash: [0u8; 32], // filled in by prove_block
+            sk_seed_hash: [0u8; 32], // overwritten by prove_block
             block_hash: [0xCC; 32],
             smt_root: [0xDD; 32],
             sig_commitment_root: [0u8; 32], // filled in by prove_block
@@ -485,6 +495,54 @@ mod tests {
         (0..n)
             .map(|i| vec![(i as u8).wrapping_add(1); 49_856])
             .collect()
+    }
+
+    #[test]
+    fn signer_key_commitment_is_domain_separated_and_deterministic() {
+        let pk_hash = [0x11u8; 32];
+        assert_eq!(
+            signer_key_commitment(&pk_hash),
+            signer_key_commitment(&pk_hash)
+        );
+        assert_ne!(
+            signer_key_commitment(&pk_hash),
+            signer_key_commitment(&[0x12u8; 32])
+        );
+
+        let mut bare = Sha3_256::new();
+        bare.update(pk_hash);
+        let bare: [u8; 32] = bare.finalize().into();
+        assert_ne!(
+            signer_key_commitment(&pk_hash),
+            bare,
+            "the commitment must be domain separated from a bare key hash"
+        );
+    }
+
+    #[test]
+    fn prove_block_binds_the_signer_commitment() {
+        let prover = ParallelBatchSigProver::new(
+            100,
+            ProofOptions::new(
+                10,
+                4,
+                0,
+                winterfell::FieldExtension::None,
+                4,
+                7,
+                winterfell::BatchingMethod::Linear,
+                winterfell::BatchingMethod::Linear,
+            ),
+        );
+        let mut pi = test_pub_inputs(4);
+        pi.sig_count = 0;
+        let result = prover
+            .prove_block(pi, &fake_sigs(4))
+            .expect("prove_block failed");
+        assert_eq!(
+            result.pub_inputs.sk_seed_hash,
+            signer_key_commitment(&result.pub_inputs.validator_pk_hash)
+        );
     }
 
     #[test]
@@ -535,13 +593,10 @@ mod tests {
         );
         let prover = ParallelBatchSigProver::new(100, fast_options.clone());
         let sigs = fake_sigs(4);
-        let sk_seed = [0x42u8; 32];
         let mut pi = test_pub_inputs(4);
         pi.sig_count = 0;
 
-        let result = prover
-            .prove_block(pi, &sigs, &sk_seed)
-            .expect("prove_block failed");
+        let result = prover.prove_block(pi, &sigs).expect("prove_block failed");
 
         assert_eq!(result.sig_hashes.len(), 4);
         assert_eq!(result.pub_inputs.sig_count, 4);
@@ -586,12 +641,9 @@ mod tests {
         );
         let prover = ParallelBatchSigProver::new(100, fast_options.clone());
         let sigs = fake_sigs(4);
-        let sk_seed = [0x42u8; 32];
         let pi = test_pub_inputs(4);
 
-        let result = prover
-            .prove_block(pi, &sigs, &sk_seed)
-            .expect("prove_block failed");
+        let result = prover.prove_block(pi, &sigs).expect("prove_block failed");
 
         // Tamper: change block_index in the public inputs before verifying.
         let mut tampered_pi = result.pub_inputs.clone();
@@ -606,13 +658,42 @@ mod tests {
     }
 
     #[test]
+    fn tampered_signer_commitment_fails_verify() {
+        // The block verifier enforces `sk_seed_hash == signer_key_commitment(
+        // validator_pk_hash)` from protocol 6, so the field must be bound by the
+        // proof itself; otherwise the check would be trivially bypassable.
+        let fast_options = ProofOptions::new(
+            10,
+            4,
+            0,
+            winterfell::FieldExtension::None,
+            4,
+            7,
+            winterfell::BatchingMethod::Linear,
+            winterfell::BatchingMethod::Linear,
+        );
+        let prover = ParallelBatchSigProver::new(100, fast_options.clone());
+        let result = prover
+            .prove_block(test_pub_inputs(4), &fake_sigs(4))
+            .expect("prove_block failed");
+
+        let mut tampered = result.pub_inputs.clone();
+        tampered.sk_seed_hash = [0xEE; 32];
+        assert_ne!(tampered.sk_seed_hash, result.pub_inputs.sk_seed_hash);
+        assert!(
+            ParallelBatchSigProver::verify_block(tampered, result.proof, &fast_options).is_err(),
+            "verification must fail when the signer commitment is altered"
+        );
+    }
+
+    #[test]
     fn inconsistent_public_inputs_are_rejected() {
         let prover = ParallelBatchSigProver::new(100, bleep_proof_options());
         let mut pi = test_pub_inputs(4);
         pi.sig_count = 3;
 
         let result = prover
-            .prove_block(pi, &fake_sigs(4), &[0x42u8; 32])
+            .prove_block(pi, &fake_sigs(4))
             .expect_err("inconsistent public inputs should be rejected");
 
         assert!(matches!(
@@ -626,7 +707,6 @@ mod tests {
     fn benchmark_100_tx_proof_generation_and_verification() {
         let transaction_count = 100;
         let signatures = fake_sigs(transaction_count);
-        let secret_seed = [0x42u8; 32];
         let prover = ParallelBatchSigProver::new(100, bleep_proof_options());
         let public_inputs = test_pub_inputs(transaction_count as u32);
 
@@ -636,7 +716,7 @@ mod tests {
 
         let mut proof_inputs = public_inputs;
         proof_inputs.sig_commitment_root = commitment_root;
-        proof_inputs.sk_seed_hash = hash_sk_seed(&secret_seed);
+        proof_inputs.sk_seed_hash = signer_key_commitment(&proof_inputs.validator_pk_hash);
 
         let trace_start = std::time::Instant::now();
         let trace = prover.build_trace(&proof_inputs, &signature_hashes);

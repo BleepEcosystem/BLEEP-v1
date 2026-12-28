@@ -114,19 +114,50 @@ See the [RPC API reference](../../docs/08-developers/api-reference.md) and the r
 
 ---
 
+## Exposure and authentication
+
+The server has **no transport security of its own**: whatever fronts it must
+terminate TLS and authenticate operators.
+
+- **Bind address.** `BLEEP_RPC_LISTEN_ADDR`, default `127.0.0.1:8545`. A
+  non-loopback address is refused unless `BLEEP_RPC_ALLOW_PUBLIC_BIND=1`; the
+  check lives in `enforce_rpc_bind_policy`, which the node binary calls too.
+- **CORS.** Off unless `BLEEP_RPC_ALLOWED_ORIGINS` lists origins (or `*`). Invalid
+  entries are logged and dropped: `warp::cors::allow_origins` panics on malformed
+  input, so nothing unvalidated ever reaches it.
+- **Issuance.** `POST /rpc/mint` and `POST /faucet/{address}` are unavailable on a
+  production chain ID regardless of `BLEEP_ENABLE_PUBLIC_MINT` /
+  `BLEEP_FAUCET_ENABLED`.
+
+Which routes require a token:
+
+| Route group | Authentication |
+|---|---|
+| Transaction submission (`/rpc/tx`, `/rpc/validator/stake`, `/rpc/validator/evidence`) | Bearer token with the matching permission |
+| Validator set changes, governance propose/vote, oracle operator registration and price updates, chaos status | Bearer token with the matching permission |
+| Layer-3 intent submission (`POST /rpc/connect/intent`) | **Public by design**: an intent is a signed user request, and the executor bond — not the API — is what makes it safe to accept |
+| Chain queries, explorer views, metrics, economics/oracle reads, BLEEP Connect read views, shard and index views | Public read-only |
+
+Anything that mutates state or spends an operator's authority is authenticated;
+read-only views are not. Adding a mutating route without an `auth_filter` should
+be treated as a bug, and the permission it needs is enforced with
+`auth_filter_with_permission`.
+
+---
+
 ## Running the Standalone RPC Server
+
+`crates/bleep-rpc/src/bin/rpc.rs` is a small Sprint-2 prototype that serves a
+handful of read endpoints. The node binary is the real server.
 
 ```bash
 cargo run --bin bleep-rpc
 ```
 
-Default listen address: `0.0.0.0:8545`
-
-Override with environment variables:
-
-```bash
-RPC_HOST=127.0.0.1 RPC_PORT=9000 cargo run --bin bleep-rpc
-```
+It follows the same bind policy as the node: `BLEEP_RPC_LISTEN_ADDR` (or
+`BLEEP_RPC_PORT` for the legacy port-only form) with a loopback default, and it
+exits with status 2 rather than binding a public interface without
+`BLEEP_RPC_ALLOW_PUBLIC_BIND=1`.
 
 ---
 
@@ -135,9 +166,14 @@ RPC_HOST=127.0.0.1 RPC_PORT=9000 cargo run --bin bleep-rpc
 ```rust
 use bleep_rpc::{rpc_routes_with_state, RpcState};
 
-let state = RpcState::new(state_manager, validator_registry, slashing_engine);
-let routes = rpc_routes_with_state(state);
-warp::serve(routes).run(([0, 0, 0, 0], 8545)).await;
+// RpcState is a builder: start from `new()` and attach what the node owns.
+let state = RpcState::new()
+    .with_state_manager(state_manager)
+    .with_validator_registry(validator_registry)
+    .with_slashing_engine(slashing_engine);
+
+let routes = rpc_routes_with_state(state); // applies the CORS policy
+warp::serve(routes).run(bleep_rpc::DEFAULT_RPC_LISTEN_ADDR.parse()?).await;
 ```
 
 ---

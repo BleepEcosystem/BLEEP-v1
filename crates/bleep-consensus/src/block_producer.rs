@@ -922,17 +922,7 @@ impl BlockProducer {
             pending = block
                 .transactions
                 .iter()
-                .map(|tx| ZKTransaction {
-                    version: tx.version,
-                    chain_id: tx.chain_id.clone(),
-                    sender: tx.sender.clone(),
-                    receiver: tx.receiver.clone(),
-                    amount: tx.amount,
-                    fee: tx.fee,
-                    timestamp: tx.timestamp,
-                    nonce: tx.nonce,
-                    signature: tx.signature.clone(),
-                })
+                .map(bleep_core::transaction::from_block_transaction)
                 .collect();
             tx_count = pending.len();
         };
@@ -955,16 +945,11 @@ impl BlockProducer {
             std::collections::HashSet::new();
 
         for (idx, zt) in pending.iter().enumerate() {
-            let block_tx = Transaction {
-                version: zt.version,
-                chain_id: zt.chain_id.clone(),
-                sender: zt.sender.clone(),
-                receiver: zt.receiver.clone(),
-                amount: zt.amount,
-                fee: zt.fee,
-                timestamp: zt.timestamp,
-                nonce: zt.nonce,
-                signature: zt.signature.clone(),
+            let Some(block_tx) = Transaction::from_ledger(zt) else {
+                // Cannot be narrowed into a block body; admission should already
+                // have rejected it, so treat it as an invalid transaction.
+                vm_results.push((idx, 0, false));
+                continue;
             };
             match bleep_core::transaction::parse_validator_stake_receiver(&zt.receiver) {
                 Ok(Some(_)) => {
@@ -994,7 +979,7 @@ impl BlockProducer {
                 IntentKind::Transfer(TransferIntent {
                     from: from_bytes,
                     to: to_bytes,
-                    amount: zt.amount as u128,
+                    amount: zt.amount,
                     memo: None,
                 }),
                 BLEEP_CHAIN_ID,
@@ -1126,16 +1111,10 @@ impl BlockProducer {
                         }
                     }
                 }
-                let block_tx = Transaction {
-                    version: zt.version,
-                    chain_id: zt.chain_id.clone(),
-                    sender: zt.sender.clone(),
-                    receiver: zt.receiver.clone(),
-                    amount: zt.amount,
-                    fee: zt.fee,
-                    timestamp: zt.timestamp,
-                    nonce: zt.nonce,
-                    signature: zt.signature.clone(),
+                let Some(block_tx) = Transaction::from_ledger(zt) else {
+                    // Money that does not fit the block body cannot be committed.
+                    failed_tx_ids.insert(Self::canonical_tx_id(zt));
+                    continue;
                 };
                 let is_stake_transaction =
                     match bleep_core::transaction::parse_validator_stake_receiver(&zt.receiver) {
@@ -1179,8 +1158,8 @@ impl BlockProducer {
                 let ok = state.apply_transfer_with_fee(
                     &zt.sender,
                     &execution_receiver,
-                    zt.amount as u128,
-                    zt.fee as u128,
+                    zt.amount,
+                    zt.fee,
                     zt.nonce,
                     zt.timestamp,
                 );
@@ -1203,17 +1182,11 @@ impl BlockProducer {
                 }
 
                 total_gas += gas;
-                block_txs.push(Transaction {
-                    version: zt.version,
-                    chain_id: zt.chain_id.clone(),
-                    sender: zt.sender.clone(),
-                    receiver: zt.receiver.clone(),
-                    amount: zt.amount,
-                    fee: zt.fee,
-                    timestamp: zt.timestamp,
-                    nonce: zt.nonce,
-                    signature: zt.signature.clone(),
-                });
+                let Some(block_tx) = Transaction::from_ledger(zt) else {
+                    failed_tx_ids.insert(Self::canonical_tx_id(zt));
+                    continue;
+                };
+                block_txs.push(block_tx);
             }
         }
 
@@ -1341,7 +1314,6 @@ impl BlockProducer {
                 &block,
                 self.blocks_per_epoch,
                 &self.config.validator_pk,
-                &self.config.validator_sk,
                 sal_commitment_root,
                 &sal_sig_hashes,
             )
@@ -1510,18 +1482,7 @@ impl BlockProducer {
 
         // ── 11: Drain committed txs from pool ─────────────────────────────────
         for tx in &block_txs {
-            let tx_id = ZKTransaction {
-                version: tx.version,
-                chain_id: tx.chain_id.clone(),
-                sender: tx.sender.clone(),
-                receiver: tx.receiver.clone(),
-                amount: tx.amount,
-                fee: tx.fee,
-                timestamp: tx.timestamp,
-                nonce: tx.nonce,
-                signature: tx.signature.clone(),
-            }
-            .get_hash();
+            let tx_id = bleep_core::transaction::from_block_transaction(tx).get_hash();
             self.tx_pool.remove_confirmed(&tx_id).await;
         }
 
@@ -1565,7 +1526,6 @@ impl BlockProducer {
         block: &Block,
         blocks_per_epoch: u64,
         validator_pk: &[u8],
-        validator_sk: &[u8],
         sig_commitment_root: [u8; 32],
         sig_hashes: &[[u8; 32]],
     ) -> Result<(Vec<u8>, u64), String> {
@@ -1581,12 +1541,9 @@ impl BlockProducer {
 
         let merkle_root_hash: [u8; 32] = Sha3_256::digest(block.merkle_root.as_bytes()).into();
         let validator_pk_hash: [u8; 32] = Sha3_256::digest(validator_pk).into();
-        let sk_seed_hash: [u8; 32] = {
-            let mut h = Sha3_256::new();
-            h.update(b"bleep_sk_seed_hash_v1");
-            h.update(&Sha3_256::digest(validator_sk)[..]);
-            h.finalize().into()
-        };
+        // Bound to the validator *public* key hash so every verifier can check it
+        // (see `bleep_zkp::batch_sig_prover::signer_key_commitment`).
+        let sk_seed_hash = bleep_zkp::batch_sig_prover::signer_key_commitment(&validator_pk_hash);
         let smt_root: [u8; 32] = Sha3_256::digest(block.shard_state_root.as_bytes()).into();
 
         let pub_inputs = ExtendedBlockPublicInputs {
@@ -1746,17 +1703,7 @@ pub fn start_block_producer(
                 .await;
             let txs: Vec<Transaction> = pending
                 .iter()
-                .map(|zt| Transaction {
-                    version: zt.version,
-                    chain_id: zt.chain_id.clone(),
-                    sender: zt.sender.clone(),
-                    receiver: zt.receiver.clone(),
-                    amount: zt.amount,
-                    fee: zt.fee,
-                    timestamp: zt.timestamp,
-                    nonce: zt.nonce,
-                    signature: zt.signature.clone(),
-                })
+                .filter_map(Transaction::from_ledger)
                 .collect();
             if txs.is_empty() {
                 continue;
@@ -1792,18 +1739,7 @@ pub fn start_block_producer(
                 continue;
             }
             for tx in &txs {
-                let tx_id = ZKTransaction {
-                    version: tx.version,
-                    chain_id: tx.chain_id.clone(),
-                    sender: tx.sender.clone(),
-                    receiver: tx.receiver.clone(),
-                    amount: tx.amount,
-                    fee: tx.fee,
-                    timestamp: tx.timestamp,
-                    nonce: tx.nonce,
-                    signature: tx.signature.clone(),
-                }
-                .get_hash();
+                let tx_id = bleep_core::transaction::from_block_transaction(tx).get_hash();
                 tx_pool.remove_confirmed(&tx_id).await;
             }
         }
@@ -1822,7 +1758,8 @@ mod real_transaction_benchmark {
         let (sender_pk, sender_sk) = generate_tx_keypair();
         let sender = bleep_crypto::derive_account_address(&sender_pk);
         let receiver = "BLEEP1lifecycle-recipient";
-        let amount = 100;
+        // The signed payload takes u64; `ZKTransaction` money is u128.
+        let amount: u64 = 100;
         let fee = bleep_core::transaction::MIN_TRANSACTION_FEE;
         let timestamp = chrono::Utc::now().timestamp().max(0) as u64;
         let chain_id = bleep_crypto::DEFAULT_CHAIN_ID;
@@ -1836,8 +1773,8 @@ mod real_transaction_benchmark {
             chain_id: chain_id.to_string(),
             sender: sender.clone(),
             receiver: receiver.to_string(),
-            amount,
-            fee,
+            amount: u128::from(amount),
+            fee: u128::from(fee),
             timestamp,
             nonce: 0,
             signature,
@@ -1855,8 +1792,8 @@ mod real_transaction_benchmark {
             chain_id: chain_id.to_string(),
             sender: sender2.clone(),
             receiver: receiver2.to_string(),
-            amount,
-            fee,
+            amount: u128::from(amount),
+            fee: u128::from(fee),
             timestamp,
             nonce: 0,
             signature: signature2,
@@ -2099,6 +2036,7 @@ mod real_transaction_benchmark {
         for index in 0..TRANSACTION_COUNT {
             let (sender_pk, sender_sk, sender) = &sender_keys[index % sender_keys.len()];
             let nonce = (index / sender_keys.len()) as u64;
+            // Signed payload fee is u64; the ledger record below is u128.
             let fee = bleep_core::transaction::MIN_TRANSACTION_FEE;
             let payload = bleep_crypto::tx_signer::tx_payload_v2(
                 bleep_crypto::DEFAULT_CHAIN_ID,
@@ -2119,7 +2057,7 @@ mod real_transaction_benchmark {
                 sender: sender.clone(),
                 receiver: receiver.to_string(),
                 amount: 1,
-                fee,
+                fee: u128::from(fee),
                 timestamp,
                 nonce,
                 signature,
