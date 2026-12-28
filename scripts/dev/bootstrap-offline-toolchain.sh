@@ -25,7 +25,7 @@ RUST_HOME="${RUST_HOME:-$HOME/rust}"
 VENDOR_DIR="${VENDOR_DIR:-/tmp/vendx}"
 WORK="${WORK:-/tmp/toolchain-bootstrap}"
 
-echo "== 1/3 rust $RUST_VERSION from @rustbin (npm) =="
+echo "== 1/4 rust $RUST_VERSION from @rustbin (npm) =="
 mkdir -p "$WORK/npm" "$RUST_HOME"
 for crate in rustc rust-std cargo rustfmt clippy; do
   url=$(curl -s "https://registry.npmjs.org/@rustbin%2F${crate}-${RUST_VERSION}-x86_64-unknown-linux-gnu" |
@@ -38,7 +38,7 @@ done
 export PATH="$RUST_HOME/bin:$HOME/.local/bin:$PATH"
 rustc --version && cargo --version
 
-echo "== 2/3 vendor bundle from arena/offline-vendor =="
+echo "== 2/4 vendor bundle from arena/offline-vendor =="
 if [ ! -d "$VENDOR_DIR" ]; then
   git -C "$(dirname "$0")/../.." fetch origin arena/offline-vendor --depth 1
   mkdir -p "$WORK/ov" && git -C "$(dirname "$0")/../.." archive FETCH_HEAD | tar -x -C "$WORK/ov"
@@ -57,7 +57,14 @@ directory = "$VENDOR_DIR"
 offline = true
 CFG
 
-echo "== 3/3 cmake + libclang from PyPI =="
+echo "== 3/4 vendor shims for rustc $RUST_VERSION =="
+if [ -x "$(dirname "$0")/apply-vendor-shims-1.88.py" ]; then
+  python3 "$(dirname "$0")/apply-vendor-shims-1.88.py" --vendor "$VENDOR_DIR" || true
+  echo "See docs/dev/VENDOR-PATCHES.md: the remaining hand edits must be present"
+  echo "in the vendor copy for the wasm/cranelift tree to compile on $RUST_VERSION."
+fi
+
+echo "== 4/4 cmake + libclang from PyPI =="
 python3 -m pip install --user --break-system-packages --quiet cmake libclang
 python3 -m pip install --break-system-packages --target "$WORK/pylibs" --quiet libclang
 export LIBCLANG_PATH="$WORK/pylibs/clang/native"
