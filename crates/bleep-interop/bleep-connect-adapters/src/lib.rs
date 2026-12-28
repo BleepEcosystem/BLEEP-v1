@@ -20,6 +20,7 @@ use tracing::debug;
 use bleep_connect_crypto::sha256;
 use bleep_connect_types::{BleepConnectError, BleepConnectResult, ChainId, InstantIntent};
 
+pub mod bitcoin;
 pub mod evm_tx;
 pub mod execution;
 pub mod mpt;
@@ -33,6 +34,10 @@ pub use evm_tx::{
 pub use execution::{
     DestinationExecutor, EvmDestinationExecutor, EvmExecutorConfig, ExecutionError,
     ExecutionOutcome, ExecutionRequest, PrivateKeySigner, SecureSigner,
+};
+pub use bitcoin::{
+    decode_compact_target, merkle_root, sha256d, verify_merkle_branch, BitcoinChainConfig,
+    BitcoinCheckpoint, BitcoinHeader, BitcoinNetwork, BitcoinSourceVerifier,
 };
 pub use verification::{
     is_finalized, require_finalized, verify_bleep_tx_inclusion, verify_fulfill_event,
@@ -1075,5 +1080,171 @@ mod tests {
                 chain
             );
         }
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SOURCE VERIFIER REGISTRY
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// Which verification a chain actually gets today.
+///
+/// This is the single place that answers "can BLEEP verify this chain?", and it
+/// is enumerated for every [`ChainId`] so no chain can be forgotten and silently
+/// treated as verified. Only [`VerifierClass::EvmLightClient`] and
+/// [`VerifierClass::BitcoinSpv`] return real verdicts; everything else is
+/// routed to [`FailClosedVerifier`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifierClass {
+    /// EVM header/Merkle-Patricia verification (`verification::EvmSourceVerifier`).
+    EvmLightClient,
+    /// Bitcoin proof-of-work SPV (`bitcoin::BitcoinSourceVerifier`), needs a
+    /// checkpoint before it can be constructed.
+    BitcoinSpv,
+    /// BLEEP finality certificates, needs the epoch committee snapshot.
+    BleepFinalityCertificates,
+    /// No verifier exists; settlement through this chain must fail.
+    FailClosed,
+}
+
+/// Classify a chain. See [`VerifierClass`].
+pub fn verifier_class(chain: ChainId) -> VerifierClass {
+    match chain {
+        ChainId::Ethereum
+        | ChainId::Polygon
+        | ChainId::Arbitrum
+        | ChainId::Optimism
+        | ChainId::Base
+        | ChainId::BSC
+        | ChainId::Avalanche
+        | ChainId::ZkSync => VerifierClass::EvmLightClient,
+        ChainId::Bitcoin => VerifierClass::BitcoinSpv,
+        ChainId::BLEEP => VerifierClass::BleepFinalityCertificates,
+        ChainId::Solana
+        | ChainId::Cosmos
+        | ChainId::Near
+        | ChainId::Polkadot
+        | ChainId::StarkNet
+        | ChainId::Filecoin
+        | ChainId::Celestia
+        | ChainId::Sui
+        | ChainId::Aptos
+        | ChainId::Custom(_) => VerifierClass::FailClosed,
+    }
+}
+
+/// Every chain this build knows about, in registry order.
+pub fn known_chains() -> Vec<ChainId> {
+    vec![
+        ChainId::Ethereum,
+        ChainId::Bitcoin,
+        ChainId::Solana,
+        ChainId::Polygon,
+        ChainId::Arbitrum,
+        ChainId::Optimism,
+        ChainId::Base,
+        ChainId::Avalanche,
+        ChainId::BSC,
+        ChainId::Cosmos,
+        ChainId::Near,
+        ChainId::Polkadot,
+        ChainId::ZkSync,
+        ChainId::StarkNet,
+        ChainId::Filecoin,
+        ChainId::Celestia,
+        ChainId::Sui,
+        ChainId::Aptos,
+        ChainId::BLEEP,
+    ]
+}
+
+/// The verifier a default deployment gets for `chain`.
+///
+/// EVM chains get [`EvmSourceVerifier`] with the table in
+/// [`EvmChainConfig::for_chain`]; Bitcoin returns a fail-closed verifier because
+/// SPV is only meaningful once an operator supplies a [`BitcoinCheckpoint`] (use
+/// [`BitcoinSourceVerifier::new`] to build the real one); BLEEP needs a committee
+/// snapshot, so it is reported as fail-closed here and built per epoch via
+/// [`BleepSourceVerifier::new`].
+pub fn default_verifier(chain: ChainId) -> Box<dyn SourceChainVerifier> {
+    match verifier_class(chain) {
+        VerifierClass::EvmLightClient => match EvmChainConfig::for_chain(chain) {
+            Some(config) => Box::new(EvmSourceVerifier::new(config)),
+            None => Box::new(FailClosedVerifier {
+                chain,
+                reason: "EVM chain id has no verification config",
+            }),
+        },
+        VerifierClass::BitcoinSpv => Box::new(FailClosedVerifier {
+            chain,
+            reason: "Bitcoin SPV requires an operator-configured checkpoint; \
+                     construct BitcoinSourceVerifier::new(BitcoinChainConfig)",
+        }),
+        VerifierClass::BleepFinalityCertificates => Box::new(FailClosedVerifier {
+            chain,
+            reason: "BLEEP verification requires the epoch committee snapshot; \
+                     construct BleepSourceVerifier::new(committee)",
+        }),
+        VerifierClass::FailClosed => Box::new(FailClosedVerifier {
+            chain,
+            reason: "no verifier is implemented for this chain",
+        }),
+    }
+}
+
+#[cfg(test)]
+mod verifier_registry_tests {
+    use super::*;
+
+    #[test]
+    fn every_known_chain_is_classified_and_none_is_silently_trusted() {
+        for chain in known_chains() {
+            let class = verifier_class(chain);
+            let verifier = default_verifier(chain);
+            assert_eq!(verifier.chain_id(), chain);
+            match class {
+                VerifierClass::EvmLightClient => {
+                    assert!(EvmChainConfig::for_chain(chain).is_some());
+                }
+                VerifierClass::BitcoinSpv | VerifierClass::BleepFinalityCertificates => {
+                    // Default deployment has no checkpoint/committee yet, so the
+                    // returned verifier must refuse rather than accept.
+                    assert!(verifier.verify_finality(1, 1_000_000).is_err());
+                }
+                VerifierClass::FailClosed => {
+                    assert!(verifier.verify_header_chain(&[]).is_err());
+                    assert!(verifier.verify_finality(1, 1_000_000).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fail_closed_chains_are_exactly_the_unimplemented_ones() {
+        let fail_closed: Vec<String> = known_chains()
+            .into_iter()
+            .filter(|c| verifier_class(*c) == VerifierClass::FailClosed)
+            .map(|c| c.canonical_name().to_string())
+            .collect();
+        assert_eq!(
+            fail_closed,
+            vec![
+                "solana", "cosmos", "near", "polkadot", "starknet", "filecoin", "celestia", "sui",
+                "aptos"
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn custom_chain_ids_never_get_a_real_verifier() {
+        assert_eq!(
+            verifier_class(ChainId::Custom(1337)),
+            VerifierClass::FailClosed
+        );
+        let verifier = default_verifier(ChainId::Custom(1337));
+        assert!(verifier.verify_finality(0, u64::MAX).is_err());
     }
 }
