@@ -3897,7 +3897,7 @@ mod tests {
             let engine = finality.engine.lock();
             assert_eq!(engine.block_state(1), Some(PbftBlockState::Prepared));
             assert_eq!(engine.block_hashes.get(&1), Some(&block_hash));
-            assert_eq!(engine.prepare_votes.get(&1).map_or(0, HashMap::len), 3);
+            assert_eq!(engine.prepare_votes.get(&1).map_or(0, |votes| votes.len()), 3);
         }
 
         for validator_id in ["v2", "v3"] {
@@ -3933,7 +3933,7 @@ mod tests {
         assert!(!clear_proposal_state(&mut engine, 7));
         assert_eq!(engine.block_state(7), Some(PbftBlockState::Prepared));
         assert_eq!(engine.block_hashes.get(&7), Some(&block_hash));
-        assert_eq!(engine.prepare_votes.get(&7).map_or(0, HashMap::len), 3);
+        assert_eq!(engine.prepare_votes.get(&7).map_or(0, |votes| votes.len()), 3);
 
         // Height 8 is only Proposed and can still be rolled back.
         let block = signed_block(&engine, &secret_keys, 8, "genesis");
