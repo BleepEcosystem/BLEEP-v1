@@ -77,7 +77,7 @@ impl CoordinatorJournalRecord {
 }
 
 /// Durable storage for coordinator state.
-pub trait CoordinatorJournal {
+pub trait CoordinatorJournal: Send {
     /// Append one record. Must not return `Ok` until the record survives a crash.
     fn append(&mut self, record: &CoordinatorJournalRecord) -> Result<(), String>;
     /// All records, in append order.
@@ -369,6 +369,144 @@ mod tests {
 
     fn coordinator_ready_to_commit() -> TwoPhaseCommitCoordinator {
         coordinator_with_votes(&[0, 1], CommitPhase::ReadyToCommit)
+    }
+
+    /// A journal whose records stay inspectable after the coordinator takes it.
+    #[derive(Clone, Default)]
+    struct SharedJournal(std::sync::Arc<std::sync::Mutex<Vec<CoordinatorJournalRecord>>>);
+
+    impl SharedJournal {
+        fn records(&self) -> Vec<CoordinatorJournalRecord> {
+            self.0.lock().expect("journal lock").clone()
+        }
+    }
+
+    impl CoordinatorJournal for SharedJournal {
+        fn append(&mut self, record: &CoordinatorJournalRecord) -> Result<(), String> {
+            self.0.lock().expect("journal lock").push(record.clone());
+            Ok(())
+        }
+
+        fn replay(&self) -> Result<Vec<CoordinatorJournalRecord>, String> {
+            Ok(self.records())
+        }
+    }
+
+    /// A journal that refuses every append, standing in for a full disk.
+    struct RefusingJournal;
+
+    impl CoordinatorJournal for RefusingJournal {
+        fn append(&mut self, _record: &CoordinatorJournalRecord) -> Result<(), String> {
+            Err("journal unavailable".to_string())
+        }
+
+        fn replay(&self) -> Result<Vec<CoordinatorJournalRecord>, String> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn manager_gives_every_transaction_its_own_durable_journal() {
+        use crate::cross_shard_2pc::CoordinatorManager;
+
+        let dir = std::env::temp_dir().join(format!(
+            "bleep-2pc-manager-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut manager = CoordinatorManager::new();
+        manager.set_journal_dir(&dir).expect("journal dir created");
+        assert_eq!(manager.journal_dir(), Some(dir.as_path()));
+        let shard = manager
+            .register_transaction(transaction(), 150)
+            .expect("transaction registered");
+
+        let coordinator = manager.get_coordinator_mut(&transaction().id).unwrap();
+        assert!(
+            coordinator.has_journal(),
+            "shard {shard:?} coordinator is not durable"
+        );
+
+        // Votes are exercised elsewhere; here only the durability of the
+        // decision matters, so move the coordinator to the commit gate.
+        coordinator.phase = CommitPhase::ReadyToCommit;
+        coordinator.execute_commit().expect("commit accepted");
+        let path = dir.join(format!("{}.jsonl", transaction().id.as_hex()));
+        let contents = std::fs::read_to_string(&path).expect("journal file on disk");
+        assert!(
+            contents.contains("CommittingPhase"),
+            "commit decision missing from {}",
+            path.display()
+        );
+
+        // The file replays into the committing phase, which is what makes a
+        // crash after the decision recoverable instead of ambiguous.
+        let journal = FileCoordinatorJournal::open(&path).expect("journal reopen");
+        let recovered = recover(&journal.replay().unwrap(), transaction().id)
+            .unwrap()
+            .expect("record present");
+        assert_eq!(recovered.phase, CommitPhase::CommittingPhase);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coordinator_writes_the_commit_decision_ahead_of_committing() {
+        let journal = SharedJournal::default();
+        let mut coordinator = coordinator_ready_to_commit().with_journal(Box::new(journal.clone()));
+        assert!(coordinator.has_journal());
+        assert!(journal.records().is_empty());
+
+        coordinator.execute_commit().expect("commit accepted");
+
+        let records = journal.records();
+        assert_eq!(records.len(), 1, "exactly the commit decision is recorded");
+        assert_eq!(records[0].snapshot.phase, CommitPhase::CommittingPhase);
+        assert_eq!(records[0].transaction_id(), transaction().id);
+
+        // A restart replays that record into the committing phase, so the
+        // coordinator resends commit instead of forgetting it decided to.
+        let recovered = recover(&records, transaction().id).unwrap().unwrap();
+        assert_eq!(recovered.phase, CommitPhase::CommittingPhase);
+    }
+
+    #[test]
+    fn a_refused_journal_append_blocks_the_commit_decision() {
+        let mut coordinator = coordinator_ready_to_commit().with_journal(Box::new(RefusingJournal));
+
+        let error = coordinator
+            .execute_commit()
+            .expect_err("commit must be refused");
+        assert!(error.contains("journal"), "unexpected error: {error}");
+        assert_eq!(
+            coordinator.phase,
+            CommitPhase::ReadyToCommit,
+            "a commit that cannot be journaled must not be entered"
+        );
+        assert!(!coordinator.is_terminal());
+    }
+
+    #[test]
+    fn coordinator_journals_abort_and_terminal_states() {
+        let journal = SharedJournal::default();
+        let mut coordinator = coordinator_at_prepare().with_journal(Box::new(journal.clone()));
+        coordinator
+            .execute_abort("timeout height reached".to_string())
+            .expect("abort accepted");
+
+        let records = journal.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].snapshot.phase, CommitPhase::Aborting);
+        assert_eq!(
+            records[0].snapshot.status,
+            CrossShardTransactionStatus::AbortedPrepare
+        );
+        assert_eq!(
+            records[0].snapshot.abort_reason.as_deref(),
+            Some("timeout height reached")
+        );
     }
 
     #[test]
