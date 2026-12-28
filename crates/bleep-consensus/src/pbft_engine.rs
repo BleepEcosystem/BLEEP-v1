@@ -25,7 +25,10 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::Notify;
@@ -361,6 +364,12 @@ pub struct LivePbftFinality {
     prepared_proposal_journal: Mutex<Option<PathBuf>>,
     local_prepare_sent: Arc<Mutex<HashSet<u64>>>,
     local_commit_sent: Arc<Mutex<HashSet<u64>>>,
+    /// When each height last had a commit vote retransmitted, so the watchdog on
+    /// the block-producer tick cannot turn into a gossip flood.
+    commit_retransmit_at: Arc<Mutex<HashMap<u64, Instant>>>,
+    /// Number of local votes re-sent because a height stayed prepared and
+    /// uncommitted. Exposed for tests and diagnostics.
+    vote_retransmissions: Arc<AtomicU64>,
     pending_votes: Arc<Mutex<HashMap<(u64, String), PendingPbftVotes>>>,
     view_change_votes: ViewChangeVotes,
     view_change_prepared_proposals: Arc<Mutex<HashMap<(u64, u64), Block>>>,
@@ -859,6 +868,8 @@ impl LivePbftFinality {
             prepared_proposal_journal: Mutex::new(None),
             local_prepare_sent: Arc::new(Mutex::new(HashSet::new())),
             local_commit_sent: Arc::new(Mutex::new(HashSet::new())),
+            commit_retransmit_at: Arc::new(Mutex::new(HashMap::new())),
+            vote_retransmissions: Arc::new(AtomicU64::new(0)),
             pending_votes: Arc::new(Mutex::new(HashMap::new())),
             view_change_votes: Arc::new(Mutex::new(HashMap::new())),
             view_change_prepared_proposals: Arc::new(Mutex::new(HashMap::new())),
@@ -1497,7 +1508,12 @@ impl LivePbftFinality {
                 "Cannot abandon locally prepared PBFT proposal at height {height}"
             ));
         }
-        clear_proposal_state(&mut engine, height);
+        if !clear_proposal_state(&mut engine, height) {
+            return Err(format!(
+                "Cannot abandon PBFT proposal at height {height}: it is prepared, and a prepared certificate must be retained"
+            ));
+        }
+        drop(engine);
         self.local_prepare_sent.lock().remove(&height);
         self.local_commit_sent.lock().remove(&height);
         self.pending_votes
@@ -1594,10 +1610,16 @@ impl LivePbftFinality {
                 && engine.block_state(height) != Some(PbftBlockState::Committed)
                 && !prepare_locks.lock().contains_key(&height);
             if is_same_uncommitted_proposal {
-                clear_proposal_state(&mut engine, height);
-                local_prepare_sent.lock().remove(&height);
-                local_commit_sent.lock().remove(&height);
-                pending_votes.lock().remove(&(height, block_hash));
+                if clear_proposal_state(&mut engine, height) {
+                    local_prepare_sent.lock().remove(&height);
+                    local_commit_sent.lock().remove(&height);
+                    pending_votes.lock().remove(&(height, block_hash));
+                } else {
+                    log::warn!(
+                        "PBFT: height {height} has been prepared for at least {:?} without committing; keeping the certificate and still counting commit votes",
+                        PBFT_VIEW_TIMEOUT
+                    );
+                }
             }
         });
     }
@@ -1609,9 +1631,22 @@ impl LivePbftFinality {
             .proposal_started_at
             .get(&height)
             .is_some_and(|started_at| started_at.elapsed() >= PBFT_VIEW_TIMEOUT);
-        if expired && !self.prepare_locks.lock().contains_key(&height) {
-            self.abandon_proposal(height)?;
+        let has_prepare_lock = self.prepare_locks.lock().contains_key(&height);
+        if !expired || has_prepare_lock {
+            return Ok(());
         }
+        // A prepared-but-uncommitted height is not stalled in the sense this guard
+        // means: the quorum evidence exists and commit votes may still be in flight
+        // from a validator that restarted. Leave it intact.
+        let is_prepared = self.engine.lock().block_state(height) == Some(PbftBlockState::Prepared);
+        if is_prepared {
+            log::warn!(
+                "PBFT: height {height} is prepared but not committed after {:?}; waiting for commit votes instead of discarding the certificate",
+                PBFT_VIEW_TIMEOUT
+            );
+            return Ok(());
+        }
+        self.abandon_proposal(height)?;
         Ok(())
     }
 
@@ -1642,6 +1677,11 @@ impl LivePbftFinality {
         engine
             .pre_prepare(block.index, block)
             .map_err(|e| e.to_string())?;
+        // A fresh attempt at this height must be allowed to vote again: a stale
+        // "already voted" latch from an earlier attempt would silence this
+        // validator for the height permanently.
+        self.local_prepare_sent.lock().remove(&block.index);
+        self.local_commit_sent.lock().remove(&block.index);
         let mut prepared_proposals = self.prepared_proposals.lock();
         prepared_proposals.retain(|height, _| *height >= block.index.saturating_sub(1));
         prepared_proposals.insert(block.index, block.clone());
@@ -1666,7 +1706,28 @@ impl LivePbftFinality {
                 return Ok(());
             }
         }
-        let message = pbft_vote_message(phase, height, &block_hash, &self.local_validator_id);
+        self.emit_local_vote(phase, height, &block_hash)?;
+        if phase == PbftPhase::Prepare {
+            self.start_local_commit_if_prepared(height)?;
+        } else if self.engine.lock().is_finalized(height) {
+            self.local_prepare_sent.lock().remove(&height);
+            self.local_commit_sent.lock().remove(&height);
+            self.finalized.notify_one();
+        }
+        Ok(())
+    }
+
+    /// Sign a vote, apply it to the local engine and broadcast it.
+    ///
+    /// Split out of `send_local_vote` so a vote can be re-sent without re-running
+    /// the prepare-lock journal or the "already voted" latches.
+    fn emit_local_vote(
+        &self,
+        phase: PbftPhase,
+        height: u64,
+        block_hash: &str,
+    ) -> Result<(), String> {
+        let message = pbft_vote_message(phase, height, block_hash, &self.local_validator_id);
         let secret_key = sphincsshake256fsimple::SecretKey::from_bytes(&self.local_secret_key)
             .map_err(|e| format!("Invalid local PBFT secret key: {e:?}"))?;
         let signature = sphincsshake256fsimple::detached_sign(&message, &secret_key)
@@ -1690,18 +1751,27 @@ impl LivePbftFinality {
         self.broadcast(&PbftMessage::Vote {
             phase,
             block_height: height,
-            block_hash,
+            block_hash: block_hash.to_string(),
             validator_id: self.local_validator_id.clone(),
             signature,
-        })?;
+        })
+    }
 
-        if phase == PbftPhase::Prepare {
-            self.start_local_commit_if_prepared(height)?;
-        } else if self.engine.lock().is_finalized(height) {
-            self.local_prepare_sent.lock().remove(&height);
-            self.local_commit_sent.lock().remove(&height);
-            self.finalized.notify_one();
-        }
+    /// Re-send an already-issued local vote.
+    ///
+    /// Votes are idempotent — a vote map is keyed by validator id — so repeating
+    /// one cannot break safety, and it is the only way a vote lost with a dropped
+    /// gossip session ever reaches its peers.
+    fn rebroadcast_local_vote(&self, phase: PbftPhase, height: u64) -> Result<(), String> {
+        let block_hash = self
+            .engine
+            .lock()
+            .block_hashes
+            .get(&height)
+            .cloned()
+            .ok_or_else(|| format!("No PBFT proposal recorded at height {height}"))?;
+        self.emit_local_vote(phase, height, &block_hash)?;
+        self.vote_retransmissions.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -1779,6 +1849,74 @@ impl LivePbftFinality {
         }
         locks.insert(height, block_hash.to_string());
         Ok(())
+    }
+
+    /// How many local votes this node has re-sent because a height stayed
+    /// prepared but uncommitted.
+    pub fn vote_retransmissions(&self) -> u64 {
+        self.vote_retransmissions.load(Ordering::Relaxed)
+    }
+
+    /// Re-send the local commit vote for every prepared-but-uncommitted height.
+    ///
+    /// PBFT vote delivery is best-effort gossip and nothing in the protocol
+    /// retransmits a vote. In the reproduced F2 stall the commit vote reached
+    /// nobody: right after a peer restart the node logged
+    /// `Gossip: send failed ... Connection refused` and then
+    /// `Gossip: no session, skipping` for the restarted peer's id, so the vote was
+    /// lost for good and the height could never reach its 3-of-3 commit quorum.
+    /// Votes are idempotent (a validator's entry in a vote map is keyed by its id),
+    /// so re-sending is always safe; this is throttled to one attempt per half
+    /// view timeout per height.
+    pub fn retransmit_stalled_commit_votes(&self) {
+        let prepared: Vec<u64> = {
+            let engine = self.engine.lock();
+            engine
+                .finalized_blocks
+                .iter()
+                .filter(|(_, state)| **state == PbftBlockState::Prepared)
+                .map(|(height, _)| *height)
+                .collect()
+        };
+        if prepared.is_empty() {
+            self.commit_retransmit_at.lock().clear();
+            return;
+        }
+        self.commit_retransmit_at
+            .lock()
+            .retain(|height, _| prepared.contains(height));
+        for height in prepared.into_iter().take(8) {
+            self.retransmit_commit_vote_if_stalled(height);
+        }
+    }
+
+    fn retransmit_commit_vote_if_stalled(&self, height: u64) {
+        if self.engine.lock().block_state(height) != Some(PbftBlockState::Prepared) {
+            return;
+        }
+        if !self.local_commit_sent.lock().contains(&height) {
+            // No commit vote was ever sent for this height; the prepared
+            // transition will send the first one.
+            return;
+        }
+        let now = Instant::now();
+        {
+            let mut last = self.commit_retransmit_at.lock();
+            if last.get(&height).is_some_and(|previous| {
+                now.saturating_duration_since(*previous) < PBFT_VIEW_TIMEOUT / 2
+            }) {
+                return;
+            }
+            last.insert(height, now);
+        }
+        match self.rebroadcast_local_vote(PbftPhase::Commit, height) {
+            Ok(()) => log::info!(
+                "PBFT: re-sent local commit vote for height {height} (prepared but not committed)"
+            ),
+            Err(error) => log::warn!(
+                "PBFT: commit-vote retransmission for height {height} failed: {error}"
+            ),
+        }
     }
 
     fn start_local_commit_if_prepared(&self, height: u64) -> Result<(), String> {
@@ -1885,12 +2023,32 @@ fn persist_prepared_proposal(path: &Path, height: u64, block: &Block) -> Result<
     Ok(())
 }
 
-fn clear_proposal_state(engine: &mut PbftConsensusEngine, height: u64) {
+/// Discard proposal-scoped local state for `height`.
+///
+/// Returns `false` and changes nothing once the height has reached `Prepared` or
+/// `Committed`. A prepared certificate is the evidence PBFT needs in order to
+/// commit, and to justify a view change; a local timeout must never destroy it.
+/// Discarding it is what turned one slow validator into a permanently stalled
+/// chain: the commit votes that arrived afterwards were dropped because the
+/// certificate they belonged to no longer existed (finding F2 in
+/// PRODUCTION-READINESS-PLAN.md).
+fn clear_proposal_state(engine: &mut PbftConsensusEngine, height: u64) -> bool {
+    match engine.finalized_blocks.get(&height) {
+        Some(PbftBlockState::Prepared) | Some(PbftBlockState::Committed) => {
+            log::warn!(
+                "PBFT: keeping proposal state at height {height} (state {:?}); a prepared certificate is never discarded",
+                engine.finalized_blocks.get(&height)
+            );
+            return false;
+        }
+        _ => {}
+    }
     engine.finalized_blocks.remove(&height);
     engine.block_hashes.remove(&height);
     engine.prepare_votes.remove(&height);
     engine.commit_votes.remove(&height);
     engine.proposal_started_at.remove(&height);
+    true
 }
 
 /// State of a block in the PBFT pipeline.
@@ -2372,6 +2530,10 @@ impl PbftConsensusEngine {
 
         // Only count commits for blocks that have reached Prepared
         if self.finalized_blocks.get(&block_height) != Some(&PbftBlockState::Prepared) {
+            log::warn!(
+                "PBFT: dropping commit vote for height {block_height} from {committer_id}; block state is {:?}, not Prepared",
+                self.finalized_blocks.get(&block_height)
+            );
             return Ok(());
         }
 
@@ -3677,5 +3839,191 @@ mod tests {
         assert!(engine
             .verify_block(&block, &epoch, &BlockchainState::new())
             .is_ok());
+    }
+
+    /// F2 regression: a height that reached `Prepared` must keep its votes and
+    /// block hash, so commit votes that arrive later (for example from a validator
+    /// that restarted) can still finalize it. Before this guard, the 30 s proposal
+    /// timer erased the certificate and every later commit vote was dropped.
+    #[tokio::test]
+    async fn prepared_height_keeps_commit_path_after_view_timeout() {
+        let (keygen, secret_keys) = engine_with_keys(&["v1", "v2", "v3"]);
+        let validator_keys: Vec<_> = keygen
+            .validator_pubkeys
+            .iter()
+            .map(|(id, key)| (id.clone(), key.clone()))
+            .collect();
+        let finality = LivePbftFinality::new(
+            "v1".into(),
+            validator_keys,
+            secret_keys["v1"].clone(),
+            keygen.validator_pubkeys["v1"].clone(),
+            None,
+        )
+        .unwrap();
+
+        let block = signed_block(&keygen, &secret_keys, 1, "genesis");
+        let block_hash = block.compute_hash();
+        finality.receive_proposal(&block).unwrap();
+        for validator_id in ["v2", "v3"] {
+            let signature = {
+                let engine = finality.engine.lock();
+                signed_vote(&engine, &secret_keys, PbftPhase::Prepare, 1, validator_id)
+            };
+            finality
+                .receive_vote(PbftPhase::Prepare, 1, &block_hash, validator_id, &signature)
+                .unwrap();
+        }
+        assert_eq!(
+            finality.engine.lock().block_state(1),
+            Some(PbftBlockState::Prepared)
+        );
+
+        // The local prepare lock is what normally blocks an abandon; drop it so the
+        // expiry path really has to decide what to do with a prepared certificate.
+        finality.prepare_locks.lock().remove(&1);
+        // Age the proposal past the view timeout, exactly as if no commit had
+        // arrived for 30 s because one validator was restarting.
+        {
+            let mut engine = finality.engine.lock();
+            engine.proposal_started_at.insert(
+                1,
+                Instant::now() - (PBFT_VIEW_TIMEOUT + Duration::from_secs(1)),
+            );
+        }
+        assert!(
+            finality.abandon_proposal(1).is_err(),
+            "a prepared proposal must not be abandonable"
+        );
+        finality.expire_stalled_proposal(1).unwrap();
+        {
+            let engine = finality.engine.lock();
+            assert_eq!(engine.block_state(1), Some(PbftBlockState::Prepared));
+            assert_eq!(engine.block_hashes.get(&1), Some(&block_hash));
+            assert_eq!(engine.prepare_votes.get(&1).map_or(0, HashMap::len), 3);
+        }
+
+        for validator_id in ["v2", "v3"] {
+            let signature = {
+                let engine = finality.engine.lock();
+                signed_vote(&engine, &secret_keys, PbftPhase::Commit, 1, validator_id)
+            };
+            finality
+                .receive_vote(PbftPhase::Commit, 1, &block_hash, validator_id, &signature)
+                .unwrap();
+        }
+        assert_eq!(
+            finality.engine.lock().block_state(1),
+            Some(PbftBlockState::Committed),
+            "commit votes that arrive after the view timeout must still finalize the prepared height"
+        );
+    }
+
+    /// A prepared or committed height is never discarded; an unprepared one is.
+    #[test]
+    fn clear_proposal_state_only_discards_unprepared_heights() {
+        let (mut engine, secret_keys) = engine_with_keys(&["v1", "v2", "v3"]);
+
+        // Height 7 reaches Prepared.
+        let block = signed_block(&engine, &secret_keys, 7, "genesis");
+        let block_hash = block.compute_hash();
+        engine.pre_prepare(7, &block).unwrap();
+        for validator_id in ["v1", "v2", "v3"] {
+            let signature = signed_vote(&engine, &secret_keys, PbftPhase::Prepare, 7, validator_id);
+            engine.process_prepare(7, validator_id, &signature).unwrap();
+        }
+        assert_eq!(engine.block_state(7), Some(PbftBlockState::Prepared));
+        assert!(!clear_proposal_state(&mut engine, 7));
+        assert_eq!(engine.block_state(7), Some(PbftBlockState::Prepared));
+        assert_eq!(engine.block_hashes.get(&7), Some(&block_hash));
+        assert_eq!(engine.prepare_votes.get(&7).map_or(0, HashMap::len), 3);
+
+        // Height 8 is only Proposed and can still be rolled back.
+        let block = signed_block(&engine, &secret_keys, 8, "genesis");
+        engine.pre_prepare(8, &block).unwrap();
+        assert!(clear_proposal_state(&mut engine, 8));
+        assert_eq!(engine.block_state(8), None);
+        assert_eq!(engine.block_hashes.get(&8), None);
+    }
+
+    /// F2 liveness: a commit vote lost with a dropped gossip session must be
+    /// re-sent while the height stays prepared, and the retransmission must be
+    /// throttled so it cannot flood the mesh.
+    #[tokio::test]
+    async fn prepared_height_retransmits_its_commit_vote() {
+        let (keygen, secret_keys) = engine_with_keys(&["v1", "v2", "v3"]);
+        let validator_keys: Vec<_> = keygen
+            .validator_pubkeys
+            .iter()
+            .map(|(id, key)| (id.clone(), key.clone()))
+            .collect();
+        let finality = LivePbftFinality::new(
+            "v1".into(),
+            validator_keys,
+            secret_keys["v1"].clone(),
+            keygen.validator_pubkeys["v1"].clone(),
+            None,
+        )
+        .unwrap();
+
+        let block = signed_block(&keygen, &secret_keys, 1, "genesis");
+        let block_hash = block.compute_hash();
+        finality.receive_proposal(&block).unwrap();
+        for validator_id in ["v2", "v3"] {
+            let signature = {
+                let engine = finality.engine.lock();
+                signed_vote(&engine, &secret_keys, PbftPhase::Prepare, 1, validator_id)
+            };
+            finality
+                .receive_vote(PbftPhase::Prepare, 1, &block_hash, validator_id, &signature)
+                .unwrap();
+        }
+        assert_eq!(
+            finality.engine.lock().block_state(1),
+            Some(PbftBlockState::Prepared)
+        );
+        assert!(finality.local_commit_sent.lock().contains(&1));
+
+        assert_eq!(finality.vote_retransmissions(), 0);
+        finality.retransmit_stalled_commit_votes();
+        assert_eq!(
+            finality.vote_retransmissions(),
+            1,
+            "a prepared, uncommitted height must re-send its commit vote"
+        );
+        finality.retransmit_stalled_commit_votes();
+        assert_eq!(
+            finality.vote_retransmissions(),
+            1,
+            "the retransmission must be throttled"
+        );
+
+        finality.commit_retransmit_at.lock().insert(
+            1,
+            Instant::now() - (PBFT_VIEW_TIMEOUT / 2 + Duration::from_secs(1)),
+        );
+        finality.retransmit_stalled_commit_votes();
+        assert_eq!(finality.vote_retransmissions(), 2);
+
+        for validator_id in ["v2", "v3"] {
+            let signature = {
+                let engine = finality.engine.lock();
+                signed_vote(&engine, &secret_keys, PbftPhase::Commit, 1, validator_id)
+            };
+            finality
+                .receive_vote(PbftPhase::Commit, 1, &block_hash, validator_id, &signature)
+                .unwrap();
+        }
+        assert_eq!(
+            finality.engine.lock().block_state(1),
+            Some(PbftBlockState::Committed)
+        );
+        finality.retransmit_stalled_commit_votes();
+        assert_eq!(
+            finality.vote_retransmissions(),
+            2,
+            "a committed height must not be retransmitted"
+        );
+        assert!(finality.commit_retransmit_at.lock().is_empty());
     }
 }

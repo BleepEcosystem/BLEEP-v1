@@ -1,7 +1,9 @@
-//! DEFERRED TO PR-5 — Cleanup PR-2 (orphan reconciliation).
-//! This file contains test code that is not wired into any module tree.
-//! PR-5 (test restoration) decides integration; it does not compile today.
-//! Full table: ORPHAN_DISPOSITIONS.md.
+//! Sprint-8 property tests (uses the `proptest` dev-dependency).
+//!
+//! Wired into the crate as `#[cfg(test)] mod proptest_sprint8;`, so it compiles and
+//! runs under `cargo test -p bleep-state`. The "DEFERRED TO PR-5" note that
+//! used to open this file was stale: the module has been part of the build
+//! since it was wired into `lib.rs`. See ORPHAN_DISPOSITIONS.md.
 
 // ============================================================================
 // BLEEP-STATE: proptest Property Tests — Sprint 8
