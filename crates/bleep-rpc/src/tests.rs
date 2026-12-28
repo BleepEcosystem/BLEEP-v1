@@ -177,7 +177,7 @@ async fn validator_stake_is_queued_as_a_signed_consensus_transaction() {
     let vrf_public_key =
         bleep_consensus::pos_engine::PoSConsensusEngine::derive_vrf_public_key(&vrf_secret)
             .unwrap();
-    let amount = 3_000;
+    let amount: u64 = 3_000;
     let timestamp = now_secs();
     let fee = bleep_core::transaction::MIN_TRANSACTION_FEE;
     let payload = bleep_crypto::tx_signer::validator_stake_payload_v2(
@@ -196,7 +196,7 @@ async fn validator_stake_is_queued_as_a_signed_consensus_transaction() {
     let proof = sign_tx_payload(&payload, &secret_key).unwrap();
     let req = StakeRequest {
         tx_type: "stake".into(),
-        amount,
+        amount: u128::from(amount),
         label: "candidate-a".into(),
         timestamp,
         signing_public_key: Some(hex::encode(&signing_public_key)),
@@ -246,17 +246,8 @@ async fn validator_stake_is_queued_as_a_signed_consensus_transaction() {
             &vrf_public_key,
         )
     );
-    let block_transaction = bleep_core::block::Transaction {
-        version: transaction.version,
-        chain_id: transaction.chain_id.clone(),
-        sender: transaction.sender.clone(),
-        receiver: transaction.receiver.clone(),
-        amount: transaction.amount,
-        fee: transaction.fee,
-        timestamp: transaction.timestamp,
-        nonce: transaction.nonce,
-        signature: transaction.signature.clone(),
-    };
+    let block_transaction = bleep_core::block::Transaction::from_ledger(&transaction)
+        .expect("stake transaction fits the block body");
     assert_eq!(
         bleep_core::transaction::transaction_execution_receiver(
             &block_transaction.sender,
@@ -424,14 +415,20 @@ async fn rpc_tx_history_returns_pending_transactions() {
     let sender = bleep_crypto::derive_account_address(&public_key);
     state_mgr.lock().set_balance(&sender, 10_000).unwrap();
     let receiver = "BLEEP1receiver".to_string();
-    let amount = 123u64;
+    let amount = 123u128;
     let timestamp = now_secs();
     let chain_id = bleep_crypto::DEFAULT_CHAIN_ID.to_string();
     let nonce = 0;
 
     let fee = bleep_core::transaction::MIN_TRANSACTION_FEE;
     let payload = bleep_crypto::tx_signer::tx_payload_v2(
-        &chain_id, &sender, &receiver, amount, fee, timestamp, nonce,
+        &chain_id,
+        &sender,
+        &receiver,
+        u64::try_from(amount).expect("fixture amount fits the signed payload"),
+        fee,
+        timestamp,
+        nonce,
     );
     let detached_sig = sign_tx_payload(&payload, &secret_key).expect("sign payload");
 
@@ -444,7 +441,7 @@ async fn rpc_tx_history_returns_pending_transactions() {
         sender: sender.clone(),
         receiver: receiver.clone(),
         amount,
-        fee,
+        fee: u128::from(fee),
         timestamp,
         nonce,
         signature,
@@ -560,7 +557,8 @@ async fn accepted_rpc_transaction_is_gossiped_to_connected_peer() {
     );
     let chain_id = bleep_crypto::DEFAULT_CHAIN_ID;
     let receiver = "BLEEP1gossip-recipient";
-    let amount = 5;
+    // The signed payload takes u64; the gossiped ZKTransaction carries u128.
+    let amount: u64 = 5;
     let fee = bleep_core::transaction::MIN_TRANSACTION_FEE;
     let timestamp = now_secs().saturating_sub(20);
     let nonce = 0;
@@ -656,7 +654,7 @@ async fn accepted_rpc_transaction_is_gossiped_to_connected_peer() {
     assert!(payload.len() < serde_json::to_vec(&received).unwrap().len());
     assert_eq!(received.sender, sender);
     assert_eq!(received.receiver, receiver);
-    assert_eq!(received.amount, amount);
+    assert_eq!(received.amount, u128::from(amount));
     assert_eq!(received.nonce, nonce);
 
     first_handle.shutdown().await;
@@ -690,7 +688,7 @@ async fn rpc_tx_nonce_includes_contiguous_pending_transactions() {
         sender: sender.clone(),
         receiver,
         amount: 1,
-        fee,
+        fee: u128::from(fee),
         timestamp,
         nonce,
         signature,

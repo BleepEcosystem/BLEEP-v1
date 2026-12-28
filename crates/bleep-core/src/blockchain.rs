@@ -255,6 +255,21 @@ impl Blockchain {
             }
         };
 
+        // ── 0. Height continuity ──────────────────────────────────────────
+        // `validate_block_link` only compares parent hashes, so without this
+        // guard a signer could append a block whose index skips heights; every
+        // consumer that derives height from the chain length would then disagree
+        // with the canonical height and silently desynchronise.
+        let expected_index = last_block.index.saturating_add(1);
+        if block.index != expected_index {
+            log::error!(
+                "Block {} rejected: expected height {expected_index} after block {}",
+                block.index,
+                last_block.index
+            );
+            return false;
+        }
+
         // ── 1. Full structural + signature validation ─────────────────────
         if (!block.transactions.is_empty() || block.index != 0) && !validate(last_block, &block) {
             log::error!("Block {} failed validation", block.index);

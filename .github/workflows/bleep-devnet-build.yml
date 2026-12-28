@@ -3,20 +3,31 @@ name: BLEEP Devnet Build
 # Builds the release `bleep` node + `bleep-cli` and publishes the binaries
 # to the `bin-artifacts` branch (split into <100 MB chunks) so they can be
 # fetched back over plain git from environments without crates.io/rustup egress.
+#
+# Two jobs on purpose:
+#   * `build` runs for pull requests and manual dispatches with read-only
+#     token permissions. It never touches another branch, so a pull request
+#     from a fork cannot push binaries into this repository.
+#   * `publish` only runs for manual dispatches and holds the write permission.
+# A pull request therefore cannot rewrite `bin-artifacts` or `bin-logs`.
 on:
   workflow_dispatch:
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - ".github/ISSUE_TEMPLATE/**"
 
 env:
   CARGO_TERM_COLOR: always
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-and-publish:
-    name: Release build + publish artifacts
+  build:
+    name: Release build
     runs-on: ubuntu-22.04
     timeout-minutes: 90
     steps:
@@ -62,23 +73,14 @@ jobs:
             exit 1
           }
 
-      - name: Publish build log on failure
+      - name: Keep the build log for failing runs
         if: failure()
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          git clone --depth 1 \
-            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "${RUNNER_TEMP}/logrepo"
-          cd "${RUNNER_TEMP}/logrepo"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout --orphan logs-tmp
-          git rm -rfq . || true
-          cp "${GITHUB_WORKSPACE}/build.log" build.log 2>/dev/null || echo "no build.log" > build.log
-          git add -f build.log
-          git commit -m "build log for run ${GITHUB_RUN_ID} (${GITHUB_SHA})"
-          git push -f origin HEAD:refs/heads/bin-logs
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Package binaries
         run: |
@@ -100,15 +102,37 @@ jobs:
           cd pkg
           tar czf bleep-binaries.tar.gz bleep bleep-cli bleep-validator-keygen bleep-admin-sign build-info.txt
           sha256sum bleep-binaries.tar.gz | tee SHA256SUMS
-          rm -f bleep bleep-cli build-info.txt
+          rm -f bleep bleep-cli bleep-validator-keygen bleep-admin-sign build-info.txt
           split -b 50m -d bleep-binaries.tar.gz chunk_
           rm -f bleep-binaries.tar.gz
           ls -la
 
+      - name: Upload packaged binaries
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bleep-release-binaries
+          path: |
+            pkg/chunk_*
+            pkg/SHA256SUMS
+          retention-days: 14
+
+  publish:
+    name: Publish to bin-artifacts
+    needs: build
+    # Pull-request builds must never overwrite the shared branches with PR
+    # binaries; only a manual dispatch publishes.
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bleep-release-binaries
+          path: pkg
+
       - name: Publish to bin-artifacts branch
-        # Only manual dispatches publish artifacts; pull_request builds must
-        # never overwrite the shared bin-artifacts branch with PR binaries.
-        if: github.event_name == 'workflow_dispatch'
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |

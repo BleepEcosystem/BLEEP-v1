@@ -369,10 +369,12 @@ impl NodeIdentity {
                 "Persisted P2P identity exceeds the maximum supported size".into(),
             ));
         }
+        // The file read above is capped at 16 KiB; decoding with a 64 MiB limit
+        // made that cap the only bound. Match the decoder to the reader.
         let (persisted, consumed): (PersistedNodeIdentity, usize) =
             bincode::serde::decode_from_slice(
                 &bytes,
-                bincode::config::standard().with_limit::<{ 64 * 1024 * 1024 }>(),
+                bincode::config::standard().with_limit::<{ 16 * 1024 }>(),
             )
             .map_err(|error| P2PError::Serialization(error.to_string()))?;
         if consumed != bytes.len() || persisted.version != 1 {

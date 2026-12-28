@@ -18,6 +18,18 @@ The BLEEP project is an **early-stage, high-concept blockchain ecosystem** being
 
 Core protocol code is **dual-licensed: MIT or Apache License 2.0, at your option**, as stated in each crate's `Cargo.toml` `license` field. Full texts: [`LICENSE`](./LICENSE) (Apache-2.0) and [`LICENSE-MIT`](./LICENSE-MIT) (MIT).
 
+Crates whose terms differ, and which therefore carry their own `LICENSE` file:
+
+| Crate | Licence | Note |
+|---|---|---|
+| `crates/bleep-ai` | MIT | AI advisory layer only: it cannot write consensus state. |
+| `crates/bleep-vm` | BUSL-1.1 | Converts to Apache-2.0 on 2028-07-13. |
+| `crates/bleep-sig-availability` | Apache-2.0 | Single licence rather than dual. |
+
+Solidity sources under `crates/bleep-interop/contracts/` carry per-file SPDX headers; they are not part of the Cargo workspace.
+
+There are no other per-crate LICENSE files. If a crate needs different terms, add the file *and* update this table.
+
 Per-crate exceptions:
 
 | Component | Licence |

@@ -162,9 +162,12 @@ Contributions touching `bleep-crypto`, `bleep-zkp`, or `bleep-wallet-core` are h
 
 ### For Documentation
 
+- Read the [BPDS standard](docs/BPDS.md) and [documentation index](docs/README.md) before making documentation changes
 - Technical claims must reference the relevant source constant, function, or file
 - Projected metrics (TPS, latency) must be labelled as simulated or measured
 - Do not claim security properties that are not verified in the codebase or audit reports
+- A material protocol, API, configuration, security, or operational change must include the corresponding documentation update, or a documented explanation of why no documentation change is required
+- Use the [BIP process](docs/10-protocol-governance/improvement-proposals.md) for substantive protocol changes; repository review is separate from on-chain governance
 
 ---
 

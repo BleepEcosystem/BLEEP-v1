@@ -277,6 +277,33 @@ Testing: targeted suites per wiring phase (p2p onion, shard layer,
 registry layout, AI advisory, indexer routes) plus the full two-wave
 workspace suite and the10/10 smoke test.
 
+## Follow-up Work Tracked From the Repository Audit (December 2026)
+
+Items below are known, named, and deliberately **not** described as done. Each
+one carries the reason it was deferred so the next contributor can pick it up
+without re-deriving the analysis.
+
+> **Closed since this table was written:** `ZKTransaction.amount`/`fee` are now
+> `u128` like every other money field (the signed payload still commits to `u64`, so
+> a single transaction is bounded by `MAX_TRANSACTION_AMOUNT` and the narrowing is
+> checked, never a cast), and the node's ~4.9k lines of startup/wiring/supervision
+> now live in the `bleep_node` library (`src/node/mod.rs`) with a thin
+> `src/bin/main.rs`. Splitting `run()` further into `config`/`wiring`/`supervision`
+> modules remains open below.
+
+| Item | Why it is not done now | Where to start |
+|---|---|---|
+
+| Verifier unit tests for seven interop crates (`bleep-connect-commitment-chain`, `-layer1-social`, `-layer2-fullnode`, `-layer3-zkproof`, `-layer4-instant`, `-crypto`, `-executor`) | These crates currently have zero direct unit tests; the invariants (quorum boundary, nullifier replay, tampered attestation) are the ones worth pinning first | Each crate's `README.md` names the specific cases to add |
+| `run()` in `src/node/mod.rs` is one long function again, now merely relocated | The extraction made it testable; splitting it into `config`/`wiring`/`supervision` modules is the next step and must be done one module at a time | `src/node/mod.rs` |
+| Root `tests/` holds only a handful of cross-crate integration tests | The suite is mostly crate-local; new end-to-end tests (node boot, RPC surface, fork choice) belong there | `tests/` at the repository root |
+| Remaining `f64` use in AI scoring (`bleep-ai`, `bleep-p2p` heuristics) | Those paths are advisory and never write consensus state; the consensus-relevant fee curve and governance decay were converted to integer arithmetic | Convert case by case, pinning values in tests |
+| `benches/` compile in CI but are not compared between runs | Criterion baselines need stable runners; the crate has `bench.yml` but no recorded threshold | `tools/bench/benchmark.sh`, `bench.yml` |
+| `cargo nextest` is not the default runner | `make test-nextest` exists; switching the workspace over needs a full green nextest run first | `Makefile`, `.github/workflows/ci.yml` |
+| The `bleep-rpc` binary is a Sprint-2 prototype that duplicates `RpcState` | It follows the node's bind policy now, but it serves a handful of endpoints and should either grow into the real server or be retired | `crates/bleep-rpc/src/bin/rpc.rs` |
+
+---
+
 ## Known Limitations and Open Research Problems
 
 These are honest gaps documented for contributors and researchers. See [`WHITEPAPER.md`](WHITEPAPER.md) Section 17 for full discussion.

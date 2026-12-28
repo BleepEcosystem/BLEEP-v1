@@ -632,6 +632,40 @@ Receiving validators reconstruct full transaction state from the gossip payload 
 
 ---
 
+### 2026-12-27 — Toolchain, money width, node extraction
+
+**A compiling toolchain exists again, but only partly usable.** Rust 1.88.0 was
+assembled from prebuilt Linux components (`rustc`, `rust-std`, `cargo`,
+`clippy`, `rustfmt`); `rustfmt` and a real `rustc` work, but `cargo check` still
+cannot resolve dependencies in this environment because there is no registry
+mirror and no `vendor/` tree, so **nothing in this entry was compiled by cargo**.
+
+Two audit items closed on that footing:
+
+- **Transaction money is `u128` end to end.** `ZKTransaction.amount`/`.fee` were
+  `u64` while balances, reservations and fee totals were `u128`. They are now
+  `u128`; the signed payload still commits to `u64`, so a single transaction is
+  bounded by `MAX_TRANSACTION_AMOUNT` and every narrowing is checked
+  (`payload_amount`, `payload_fee`, `Transaction::from_ledger`,
+  `from_block_transaction`) rather than cast. Transaction IDs are unchanged for
+  every transaction the network can carry, because the preimage did not change.
+- **The node is a library.** The ~4.9k lines of startup, wiring and supervision
+  moved from `src/bin/main.rs` into `src/node/mod.rs` behind `src/lib.rs`, so
+  `cargo test -p bleep-root --lib` reaches them. The entry point is now ~25
+  lines: logging, banner, one await, and `Err` → logged reason + non-zero exit.
+  The six `process::exit(1)` calls that lived inside `run()` return errors now.
+
+Verification for both: `rustfmt` clean, tree-sitter parse across 365 files, the
+four repository gates, and `scripts/offline_typecheck/run.sh --test`, which
+type-checks `transaction.rs` and `mempool.rs` against stub APIs with real `rustc`
+and executes five unit tests (four new money-width tests plus the mempool/blocks
+transaction-id equivalence). Everything
+else — `block_producer.rs`, `bleep-rpc`, `bleep-cli`, the node library — was
+edited without a compiler and must be confirmed by
+`cargo check --workspace --all-targets` on a machine with registry access.
+
+---
+
 ### Pre-Testnet Runtime Status
 
 The source contains a node launcher, but local startup is not evidence of a
@@ -642,7 +676,8 @@ implementation details are relevant when interpreting startup messages:
 - Governance is initialized with a configured quorum denominator; this is not
   a measurement of live network stake.
 - The RPC bind address is configurable with `BLEEP_RPC_LISTEN_ADDR` and
-  defaults to `0.0.0.0:8545`. No fixed endpoint count is asserted.
+  defaults to `127.0.0.1:8545`; a non-loopback address is refused unless
+  `BLEEP_RPC_ALLOW_PUBLIC_BIND=1`. No fixed endpoint count is asserted.
 - Public-network startup requires a trusted validator-registry snapshot. The
   single-node development mode does not produce a shared-network genesis.
 - External bridge use requires a real deployed contract address; no Sepolia

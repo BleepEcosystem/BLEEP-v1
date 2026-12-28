@@ -9,7 +9,9 @@ by the pre-cleanup audit and re-verified by PR-2's module-tree resolver
 Disposition counts: **12 integrate · 30 archive · 12 defer to PR-5 = 54**.
 
 Each file carries a header comment (`ARCHIVED — Cleanup PR-2` /
-`DEFERRED TO PR-5`) matching this table.
+`DEFERRED TO PR-5`) matching this table. Files in the `ARCHIVE` and `DEFER`
+groups have since been relocated to `archive/orphans/` (see PR-6 below); the
+paths in the tables above are their original locations.
 
 ## INTEGRATE (12) — wired into the module tree
 
@@ -99,6 +101,69 @@ them (target count from the audit: 125 dead tests):
    manifest is noted for PR-4 (binary/tooling cleanup).
 4. **`.github-deny.toml`** — zero references; deletion still requires
    explicit user approval (tracked from the audit; not touched here).
+
+## PR-6 — archived files relocated to `archive/orphans/`
+
+The 33 files this document recorded as archived (`ARCHIVE`) or deferred
+(`DEFER`) for never having been wired into a module tree had been left inside
+`crates/*/src/`, where `rustc` never reads them but readers and grep-based
+rules do. Two of them (`bleep-governance/src/off_chain_voting.rs`,
+`bleep-governance/src/self_amending.rs`) plus `bleep-rpc/src/rpc.rs` had
+stopped parsing entirely without anyone noticing, because no build ever
+compiled them.
+
+They now live under `archive/orphans/<crate>/src/…` with their dispositions
+unchanged: still in the tree, still never deleted, no longer masquerading as
+live code. See [`archive/README.md`](archive/README.md) for the layout and for
+how to bring one back.
+
+Two consequences worth noting:
+
+- `crates/bleep-consensus/src/consensus/networking.rs` was **not** moved: the
+  earlier audit had integrated it (`pub mod networking;` in `src/consensus.rs`),
+  and it is live.
+- Every remaining `.rs` file under `crates/` now parses, so a new parse error is
+  a real signal rather than one of three known-bad files.
+
+`scripts/check_no_orphan_sources.sh` (run in CI and from `make check`) fails if a
+file under `crates/*/src/` is unreachable from `lib.rs` / `main.rs` / a `[[bin]]`
+path / an inline `mod` block, so this drift cannot come back.
+
+| Original path | Archived path |
+|---|---|
+| `crates/bleep-ai/src/bleep_automation.rs` | `archive/orphans/bleep-ai/src/bleep_automation.rs` |
+| `crates/bleep-ai/src/contract_optimization.rs` | `archive/orphans/bleep-ai/src/contract_optimization.rs` |
+| `crates/bleep-ai/src/decision_engine.rs` | `archive/orphans/bleep-ai/src/decision_engine.rs` |
+| `crates/bleep-ai/src/machine_learning.rs` | `archive/orphans/bleep-ai/src/machine_learning.rs` |
+| `crates/bleep-ai/src/mod.rs` | `archive/orphans/bleep-ai/src/mod.rs` |
+| `crates/bleep-ai/src/tests.rs` | `archive/orphans/bleep-ai/src/tests.rs` |
+| `crates/bleep-consensus/src/ai_adaptive_logic.rs` | `archive/orphans/bleep-consensus/src/ai_adaptive_logic.rs` |
+| `crates/bleep-consensus/src/mod.rs` | `archive/orphans/bleep-consensus/src/mod.rs` |
+| `crates/bleep-core/src/mod.rs` | `archive/orphans/bleep-core/src/mod.rs` |
+| `crates/bleep-crypto/src/pq_crypto_old.rs` | `archive/orphans/bleep-crypto/src/pq_crypto_old.rs` |
+| `crates/bleep-governance/src/mod.rs` | `archive/orphans/bleep-governance/src/mod.rs` |
+| `crates/bleep-governance/src/off_chain_voting.rs` | `archive/orphans/bleep-governance/src/off_chain_voting.rs` |
+| `crates/bleep-governance/src/self_amending.rs` | `archive/orphans/bleep-governance/src/self_amending.rs` |
+| `crates/bleep-governance/src/tests.rs` | `archive/orphans/bleep-governance/src/tests.rs` |
+| `crates/bleep-p2p/src/P2PNode.rs` | `archive/orphans/bleep-p2p/src/P2PNode.rs` |
+| `crates/bleep-p2p/src/mod.rs` | `archive/orphans/bleep-p2p/src/mod.rs` |
+| `crates/bleep-p2p/src/p2p_network.rs` | `archive/orphans/bleep-p2p/src/p2p_network.rs` |
+| `crates/bleep-p2p/src/peer_manager/ai_trust_scoring.rs` | `archive/orphans/bleep-p2p/src/peer_manager/ai_trust_scoring.rs` |
+| `crates/bleep-p2p/src/peer_manager/gossip_protocol.rs` | `archive/orphans/bleep-p2p/src/peer_manager/gossip_protocol.rs` |
+| `crates/bleep-p2p/src/peer_manager/mesh_network.rs` | `archive/orphans/bleep-p2p/src/peer_manager/mesh_network.rs` |
+| `crates/bleep-p2p/src/peer_manager/multi_hop.rs` | `archive/orphans/bleep-p2p/src/peer_manager/multi_hop.rs` |
+| `crates/bleep-p2p/src/peer_manager/onion_routing.rs` | `archive/orphans/bleep-p2p/src/peer_manager/onion_routing.rs` |
+| `crates/bleep-p2p/src/peer_manager/quantum_crypto.rs` | `archive/orphans/bleep-p2p/src/peer_manager/quantum_crypto.rs` |
+| `crates/bleep-p2p/src/peer_manager/zero_knowledge.rs` | `archive/orphans/bleep-p2p/src/peer_manager/zero_knowledge.rs` |
+| `crates/bleep-pat/src/ai_automation.rs` | `archive/orphans/bleep-pat/src/ai_automation.rs` |
+| `crates/bleep-pat/src/mod.rs` | `archive/orphans/bleep-pat/src/mod.rs` |
+| `crates/bleep-pat/src/pat_core.rs` | `archive/orphans/bleep-pat/src/pat_core.rs` |
+| `crates/bleep-pat/src/tests.rs` | `archive/orphans/bleep-pat/src/tests.rs` |
+| `crates/bleep-rpc/src/rpc.rs` | `archive/orphans/bleep-rpc/src/rpc.rs` |
+| `crates/bleep-state/src/mod.rs` | `archive/orphans/bleep-state/src/mod.rs` |
+| `crates/bleep-telemetry/src/energy_module.rs` | `archive/orphans/bleep-telemetry/src/energy_module.rs` |
+| `crates/bleep-telemetry/src/tests.rs` | `archive/orphans/bleep-telemetry/src/tests.rs` |
+| `crates/bleep-wallet-core/src/mod.rs` | `archive/orphans/bleep-wallet-core/src/mod.rs` |
 
 ## Validation (PR-2)
 

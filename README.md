@@ -10,6 +10,8 @@
 
 </div>
 
+> **Documentation status:** The BPDS documentation framework is in progress. See the [documentation index](docs/README.md), [capability status](docs/CAPABILITY_STATUS.md), and [investor overview](INVESTOR_OVERVIEW.md). Existing technical narratives require claim-by-claim review before investor use.
+
 ---
 
 ## What is BLEEP?
@@ -109,11 +111,11 @@ or share it publicly.
 [9/16]  ✅ BleepEconomicsRuntime — fee market, oracle, emission schedule
 [10/16] ✅ BLEEP Connect: ETH, BSC, SOL, COSMOS, DOT adapters registered
 [11/16] ✅ Telemetry (Prometheus-compatible) active
-[12/16] ✅ P2P node listening on 0.0.0.0:7700
+[12/16] ✅ P2P node listening on 127.0.0.1:7700
 [13/16] ✅ MempoolBridge active (500ms drain cycle)
 [14/16] ✅ BlockProducer online (3s slots, PoS-BFT, STARK proofs, P2P gossip)
 [15/16] ✅ Consensus engine — PoS-Normal mode
-[16/16] ✅ JSON-RPC server listening on the configured address (default 0.0.0.0:8545)
+[16/16] ✅ JSON-RPC server listening on the configured address (default 127.0.0.1:8545)
 ```
 
 ### Configure Sepolia Bridge
@@ -152,7 +154,7 @@ registration endpoint. The CLI itself requires a server-issued
 
 ## Architecture
 
-BLEEP is a **29-crate Cargo workspace** with an acyclic dependency graph enforced at build time. Each crate has a single defined responsibility. A vulnerability in networking cannot directly access private key material. A change to execution cannot modify cryptographic behaviour.
+BLEEP is a **31-crate Cargo workspace** with an acyclic dependency graph enforced at build time. Each crate has a single defined responsibility. A vulnerability in networking cannot directly access private key material. A change to execution cannot modify cryptographic behaviour.
 
 ### System Overview
 
@@ -166,7 +168,7 @@ graph TB
 
     subgraph NET["Network Layer"]
         P2P["bleep-p2p\nKademlia DHT · Gossip · Onion Routing"]
-        RPC["bleep-rpc\n46 JSON-RPC Endpoints"]
+        RPC["bleep-rpc\nJSON-RPC API"]
         AUTH["bleep-auth\nJWT · RBAC · Audit Log"]
     end
 
@@ -237,7 +239,7 @@ crates/
 ├── bleep-pat             # Programmable Asset Token engine — 6-layer intent-driven architecture
 ├── bleep-ai              # Deterministic AI advisory — AIConstraintValidator, DeterministicInferenceEngine
 ├── bleep-p2p             # Kademlia DHT (k=20), Plumtree gossip (fanout=8), onion routing
-├── bleep-rpc             # 46 JSON-RPC endpoints — health, state, proof, governance, bridge, AI
+├── bleep-rpc             # JSON-RPC API (101 route entries) — health, state, proof, governance, bridge, AI
 ├── bleep-auth            # Credentials, JWT, RBAC, tamper-evident audit log, validator binding
 ├── bleep-scheduler       # 20 built-in protocol maintenance tasks
 ├── bleep-economics       # Tokenomics, EIP-1559-style fee market, validator incentives, oracle bridge
@@ -796,9 +798,44 @@ Every security-relevant event is written to a tamper-evident audit log backed by
 
 ---
 
+## Exposure and cross-origin settings
+
+The node validates its own exposure at startup instead of trusting defaults.
+These variables are the documented contract; the code that enforces them is
+`apply_runtime_configuration_defaults`, `enforce_rpc_bind_policy` in
+`src/node/mod.rs` (the node library behind the thin `src/bin/main.rs`) and
+`parse_cors_policy` in `crates/bleep-rpc/src/lib.rs`.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `BLEEP_JWT_SECRET` | **required** | Base64 secret, ≥32 bytes decoded. Startup fails without it. |
+| `BLEEP_JWT_TOKEN_BINDING` | `issuer-bound` | `issuer-bound` ties each JWT to the node that issued it; `portable` accepts a token minted by any node sharing the secret. Use `portable` only behind a shared gateway. |
+| `BLEEP_ALLOW_EPHEMERAL_JWT_SECRET` | unset | Development escape hatch: generate a throwaway secret when none is configured. Never set on a real network. |
+| `BLEEP_RPC_LISTEN_ADDR` | `127.0.0.1:8545` | RPC bind address. |
+| `BLEEP_RPC_ALLOW_PUBLIC_BIND` | unset | Required, as `1`, to bind a non-loopback address. The RPC server has no TLS. |
+| `BLEEP_RPC_ALLOWED_ORIGINS` | unset (no CORS) | Comma-separated browser origins (`https://explorer.example.org`), or `*`. Invalid entries are logged and dropped, never fatal. |
+| `BLEEP_NETWORK_MODE` | `pretestnet` | `pretestnet`, `testnet`, `dev`, or `mainnet`. |
+| `BLEEP_CHAIN_ID` | from network config | Chain identifier; a production chain ID disables faucet and public mint regardless of other flags. |
+| `BLEEP_FAUCET_ENABLED` | unset | Enables `POST /faucet/{address}` on non-production chains only. |
+| `BLEEP_ENABLE_PUBLIC_MINT` | unset | Enables the public mint endpoint on non-production chains only. |
+
+Mutating RPC routes require a bearer token with a specific permission; read-only
+views are public. The four intentionally public writes (intent submission, the
+chain-gated faucet, login and its challenge) are listed in
+`scripts/check_rpc_auth_coverage.sh`, and CI fails if a new mutating route is
+added without an authorization filter.
+
+---
+
 ## RPC Endpoints
 
-46 JSON-RPC endpoints on `0.0.0.0:8545`. Full specification: [`docs/specs/rpc_api_spec.md`](docs/specs/rpc_api_spec.md).
+The API registers 101 `warp::path!` route entries (some are segments of one
+endpoint) and listens on `127.0.0.1:8545` by default. Cross-origin access is off
+unless origins are named explicitly, and the server refuses a non-loopback
+listen address unless the operator opts in — see
+[Exposure and cross-origin settings](#exposure-and-cross-origin-settings).
+See the [RPC API reference](docs/08-developers/api-reference.md) and the
+[RPC crate README](crates/bleep-rpc/README.md).
 
 ```
 Core

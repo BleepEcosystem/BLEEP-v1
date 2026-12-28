@@ -247,7 +247,7 @@ cargo run --bin bleep_admin -- estimate-gas \
   --node http://localhost:8545
 ```
 
-The BLEEP VM normalises gas across all engines. See the [Unified Gas Model](../bleep-vm.md) section for exchange rates.
+The BLEEP VM normalises gas across all engines. See the [VM crate README](../../crates/bleep-vm/README.md) for the current gas-model documentation.
 
 ---
 
@@ -293,11 +293,11 @@ Before deploying to testnet or mainnet:
 
 ## Next Steps
 
-- Read the [PAT specification](../pat.md) for advanced programmable asset patterns.
-- Explore the [BLEEP VM Architecture](../bleep-vm.md) to understand sandbox constraints.
-- Review the [RPC API Specification](../specs/rpc_api_spec.md) for all available endpoints.
+- Read the [PAT crate README](../../crates/bleep-pat/README.md) for programmable asset documentation.
+- Explore the [BLEEP VM crate README](../../crates/bleep-vm/README.md) to understand sandbox constraints.
+- Review the [RPC API reference](../08-developers/api-reference.md) for available endpoints.
 - Join the testnet — see the [Validator Guide](../VALIDATOR_GUIDE.md).
 
 ---
 
-*See also: [Build a Node](build_node.md) | [Architecture Overview](../architecture.md) | [Glossary](../glossary.md)*
+*See also: [Build a Node](build_node.md) | [Architecture Overview](../codebase-architecture.md) | [Glossary](../glossary.md)*

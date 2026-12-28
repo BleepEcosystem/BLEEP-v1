@@ -1,6 +1,6 @@
 use crate::consensus::BLEEPAdaptiveConsensus;
 use crate::p2p::P2PNode;
-use crate::state_storage::BlockchainState;
+use crate::state_storage::{BlockchainState, ShardTransfer, StateUpdateError};
 use crate::transaction::Transaction;
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
@@ -11,6 +11,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 const SHARD_SNAPSHOT_MAGIC: [u8; 8] = *b"BLEEPSH1";
+
+/// Snapshot layout version.
+///
+/// Bumped from 1 when the shard balance projection widened from `u64` to `u128`
+/// (matching `StateManager`). Version-1 payloads are rejected with an explicit
+/// message instead of decoding into a wrong-width balance table.
+const SHARD_SNAPSHOT_VERSION: u8 = 2;
 
 #[derive(Debug)]
 pub enum BLEEPError {
@@ -159,7 +166,7 @@ impl BLEEPShardingModule {
                             .any(|(_, committed_id)| committed_id == id)
                 });
                 if consumed != bytes.len()
-                    || snapshot.version != 1
+                    || snapshot.version != SHARD_SNAPSHOT_VERSION
                     || snapshot.shard_id != shard_id
                     || snapshot.state.shard_id != shard_id
                     || !commits_valid
@@ -375,7 +382,9 @@ impl BLEEPShardingModule {
             .get(&home_shard_id)
             .ok_or(BLEEPError::InvalidShard)?
             .get_balance(&transaction.from);
-        if transaction.amount == 0 || sender_balance < transaction.amount {
+        // The wire transaction carries a u64 amount; shard balances are u128.
+        let amount = u128::from(transaction.amount);
+        if transaction.amount == 0 || sender_balance < amount {
             return Err(BLEEPError::Other(format!(
                 "transaction {} has zero amount or insufficient sender balance",
                 transaction.id
@@ -387,7 +396,7 @@ impl BLEEPShardingModule {
                 .and_then(|state| state.balances.get(&transaction.to))
                 .copied()
                 .unwrap_or_default()
-                .checked_add(transaction.amount)
+                .checked_add(amount)
                 .ok_or_else(|| {
                     BLEEPError::Other(format!(
                         "transaction {} would overflow receiver balance",
@@ -412,15 +421,36 @@ impl BLEEPShardingModule {
                 .transactions
                 .clone()
         };
-        let state = self
+        // Stage the update on a clone: a rejected transfer must leave the shard
+        // projection untouched rather than half-applied.
+        let mut updated_state = self
             .shard_states
-            .get_mut(&home_shard_id)
+            .get(&home_shard_id)
+            .cloned()
             .ok_or(BLEEPError::InvalidShard)?;
-        state.update_state(std::slice::from_ref(transaction));
-        state.metadata.insert(
+        // The shard projection tracks value movement only; the wire transaction
+        // carries a u64 amount, which widens losslessly into the u128 ledger.
+        let transfer = ShardTransfer::new(
+            transaction.from.clone(),
+            transaction.to.clone(),
+            u128::from(transaction.amount),
+        );
+        updated_state
+            .update_state(std::slice::from_ref(&transfer))
+            .map_err(|error: StateUpdateError| {
+                // The shard id is derived from the sender's address, so it stays out of
+                // the log line: the transaction id already identifies the rejection.
+                error!(
+                    "Transaction {} rejected by shard state: {error}",
+                    transaction.id
+                );
+                BLEEPError::Other(format!("shard state update rejected: {error}"))
+            })?;
+        updated_state.metadata.insert(
             format!("bleep:committed-transaction:v1:{}", transaction.id),
             fingerprint,
         );
+        self.shard_states.insert(home_shard_id, updated_state);
         self.committed_transaction_ids
             .insert((home_shard_id, transaction.id));
         {
@@ -477,7 +507,7 @@ impl BLEEPShardingModule {
         committed_transaction_ids.sort_unstable();
         let snapshot = PersistedShard {
             magic: SHARD_SNAPSHOT_MAGIC,
-            version: 1,
+            version: SHARD_SNAPSHOT_VERSION,
             shard_id,
             state: state.clone(),
             transactions: shard.transactions.iter().cloned().collect(),

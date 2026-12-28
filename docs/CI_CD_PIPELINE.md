@@ -456,7 +456,8 @@ For CI/CD issues or improvements:
 
 ## Further Reading
 
+- [Documentation workflow and BPDS checks](../.github/workflows/docs.yml) — runs `python3 tools/docs/check_docs.py` for BPDS metadata and relative Markdown links.
 - [GitHub Actions Documentation](https://docs.github.com/en/actions)
 - [Rust Build Performance](https://doc.rust-lang.org/cargo/profiles/)
 - [Docker Best Practices](https://docs.docker.com/develop/dev-best-practices/)
-- [BLEEP Architecture](../PHASE5_COMPLETE_ARCHITECTURE.md)
+- [BLEEP Architecture](codebase-architecture.md)

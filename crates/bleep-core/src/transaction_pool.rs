@@ -43,17 +43,24 @@ fn pool_size_bytes(transactions: &[ZKTransaction]) -> usize {
     })
 }
 
-fn transaction_payload_hash(transaction: &ZKTransaction) -> [u8; 32] {
+/// Payload hash used for replay detection.
+///
+/// Returns `None` when the money fields do not fit the signed payload: such a
+/// transaction cannot be authorized, and hashing a truncated value would make two
+/// different transactions look like the same replay.
+fn transaction_payload_hash(transaction: &ZKTransaction) -> Option<[u8; 32]> {
+    let amount = transaction.payload_amount().ok()?;
+    let fee = transaction.payload_fee().ok()?;
     let payload = bleep_crypto::tx_signer::tx_payload_v2(
         &transaction.chain_id,
         &transaction.sender,
         &transaction.receiver,
-        transaction.amount,
-        transaction.fee,
+        amount,
+        fee,
         transaction.timestamp,
         transaction.nonce,
     );
-    Sha256::digest(payload).into()
+    Some(Sha256::digest(payload).into())
 }
 
 fn durable_transaction_key(transaction_id: &str) -> String {
@@ -129,7 +136,7 @@ impl TransactionPool {
             );
             return false;
         }
-        if transaction.version != 2 || transaction.fee < MIN_TRANSACTION_FEE {
+        if transaction.version != 2 || transaction.fee < u128::from(MIN_TRANSACTION_FEE) {
             log::warn!("[TxPool] Rejected: transaction is not fee-bearing V2");
             return false;
         }
@@ -183,7 +190,10 @@ impl TransactionPool {
         //
         // Hash the canonical payload (same bytes that were signed).
         // This catches exact replays (same sender/receiver/amount/timestamp).
-        let tx_hash = transaction_payload_hash(&transaction);
+        let Some(tx_hash) = transaction_payload_hash(&transaction) else {
+            log::error!("[TxPool] Rejected: money fields exceed the signed payload");
+            return false;
+        };
         let mut pool = self.pool.lock().await;
         let mut seen = self.seen_hashes.lock().await;
         if seen.contains(&tx_hash) {
@@ -401,7 +411,7 @@ impl TransactionPool {
         self.sig_cache
             .lock()
             .retain(|sig_hash, _| active_sig_hashes.contains(sig_hash));
-        let active_hashes: HashSet<_> = pool.iter().map(transaction_payload_hash).collect();
+        let active_hashes: HashSet<_> = pool.iter().filter_map(transaction_payload_hash).collect();
         self.seen_hashes
             .lock()
             .await
@@ -465,7 +475,7 @@ impl TransactionPool {
         self.sig_cache
             .lock()
             .retain(|sig_hash, _| active_sig_hashes.contains(sig_hash));
-        let active_hashes: HashSet<_> = pool.iter().map(transaction_payload_hash).collect();
+        let active_hashes: HashSet<_> = pool.iter().filter_map(transaction_payload_hash).collect();
         self.seen_hashes
             .lock()
             .await
@@ -605,8 +615,9 @@ mod tests {
             chain_id,
             sender: sender.to_string(),
             receiver: receiver.to_string(),
-            amount,
-            fee,
+            // The signed payload fixes the ceiling at u64; the ledger field is u128.
+            amount: u128::from(amount),
+            fee: u128::from(fee),
             timestamp,
             nonce,
             signature,
