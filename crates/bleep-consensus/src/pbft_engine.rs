@@ -1909,13 +1909,10 @@ impl LivePbftFinality {
             }
             last.insert(height, now);
         }
-        match self.rebroadcast_local_vote(PbftPhase::Commit, height) {
-            Ok(()) => log::info!(
-                "PBFT: re-sent local commit vote for height {height} (prepared but not committed)"
-            ),
-            Err(error) => log::warn!(
-                "PBFT: commit-vote retransmission for height {height} failed: {error}"
-            ),
+        if let Err(error) = self.rebroadcast_local_vote(PbftPhase::Commit, height) {
+            log::warn!("PBFT: commit-vote retransmission failed at height {height}: {error}");
+        } else {
+            log::info!("PBFT: re-sent local commit vote for height {height}");
         }
     }
 
