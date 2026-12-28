@@ -12,7 +12,7 @@ CARGO_JOBS_ARG = $(if $(CARGO_JOBS),--jobs $(CARGO_JOBS),)
 CRATE ?= bleep-core
 
 .PHONY: all build test test-crate test-nextest clean fmt fmt-fix clippy check \
-        check-crate gates docs lint-bash typecheck-offline help chaos-baseline \
+        check-crate gates docs lint-bash localnet localnet-down typecheck-offline help chaos-baseline \
         chaos-complete benchmark-host benchmark
 
 # Default target
@@ -80,8 +80,21 @@ docs:
 typecheck-offline:
 	bash scripts/offline_typecheck/run.sh --test
 
+# Bring up a real N-validator network on loopback, assert agreement, tear down.
+# Needs release binaries: `cargo build --release --bin bleep --bin bleep-validator-keygen`.
+localnet:
+	@test -x target/release/bleep -a -x target/release/bleep-validator-keygen || \
+		{ echo "build first: cargo build --release --bin bleep --bin bleep-validator-keygen" >&2; exit 1; }
+	scripts/devnet/localnet.sh up --validators $${VALIDATORS:-4} --fresh
+	scripts/devnet/localnet.sh verify
+	-scripts/devnet/localnet.sh down
+
+# Stop and delete a local network started by `make localnet`.
+localnet-down:
+	scripts/devnet/localnet.sh down
+
 lint-bash:
-	@for script in scripts/*.sh tools/**/*.sh; do \
+	@for script in scripts/*.sh scripts/**/*.sh tools/**/*.sh; do \
 		[ -f "$$script" ] || continue; \
 		bash -n "$$script" || { echo "syntax error in $$script" >&2; exit 1; }; \
 	done
@@ -108,6 +121,8 @@ help:
 	@echo "  check-crate  - Type-check one crate (CRATE=bleep-p2p)"
 	@echo "  gates        - Stub-verifier, orphan-source and docs gates only"
 	@echo "  typecheck-offline - Type-check + unit-test transaction money, no registry needed"
+	@echo "  localnet     - Multi-validator loopback network: up, verify, down"
+	@echo "  localnet-down- Stop and delete a network started by 'make localnet'"
 	@echo "  fmt/fmt-fix  - Check / apply rustfmt"
 	@echo "  clippy       - Lints with -D warnings for the whole workspace"
 	@echo "  clean        - Remove build artifacts"
