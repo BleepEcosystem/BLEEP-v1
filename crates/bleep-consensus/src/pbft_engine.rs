@@ -1387,16 +1387,41 @@ impl LivePbftFinality {
         validator_keys: &[(String, Vec<u8>)],
         validator_stakes: &[(String, u128)],
     ) -> Result<(), String> {
-        if self
+        // A verified certificate proves more than 2/3 of the committee committed
+        // this block. A local prepare lock on a *different* block at the same
+        // height therefore cannot have reached commit — the certified vote weight
+        // rules out two committed blocks — so the stale lock must not veto the
+        // certificate. Refusing here stranded a live validator forever: the rest
+        // of the network advanced, and the node re-rejected every certificate and
+        // block-sync message for that height ("PBFT certificate conflicts with
+        // the local prepare lock").
+        let conflicting_lock = self
             .prepare_locks
             .lock()
             .get(&block.index)
-            .is_some_and(|locked_hash| locked_hash != &certificate.block_hash)
-        {
-            return Err(format!(
-                "PBFT certificate conflicts with the local prepare lock at height {}",
-                block.index
-            ));
+            .cloned()
+            .filter(|locked_hash| locked_hash != &certificate.block_hash);
+        if let Some(locked_hash) = conflicting_lock.as_deref() {
+            let already_finalized_elsewhere = {
+                let engine = self.engine.lock();
+                engine.is_finalized(block.index)
+                    && engine.block_hashes.get(&block.index).map(String::as_str)
+                        != Some(certificate.block_hash.as_str())
+            };
+            if already_finalized_elsewhere {
+                // Two different finalized blocks at one height: that is a safety
+                // alarm, not a sync problem, so it must not be papered over.
+                return Err(format!(
+                    "PBFT safety violation at height {}: a certificate for {} conflicts with the finalized block",
+                    block.index, certificate.block_hash
+                ));
+            }
+            warn!(
+                "Discarding stale PBFT prepare lock at height {} (locked {}) superseded by a verified certificate for {}",
+                block.index, locked_hash, certificate.block_hash
+            );
+            self.prepare_locks.lock().remove(&block.index);
+            self.prepared_proposals.lock().remove(&block.index);
         }
         let mut engine = self.engine.lock();
         if engine.total_validators != validator_keys.len()
@@ -1420,10 +1445,27 @@ impl LivePbftFinality {
             .get(&block.index)
             .is_some_and(|known| known != &certificate.block_hash)
         {
-            return Err(format!(
-                "Conflicting PBFT certificate at height {}",
-                block.index
-            ));
+            // Only a *finalized* height is allowed to disagree; anything else is
+            // the node's own uncommitted bookkeeping and the certificate wins.
+            if engine.is_finalized(block.index)
+                && engine.finalized_blocks.get(&block.index) == Some(&PbftBlockState::Committed)
+            {
+                return Err(format!(
+                    "Conflicting PBFT certificate at height {}",
+                    block.index
+                ));
+            }
+            warn!(
+                "Replacing uncommitted PBFT block hash at height {} ({}) with the certified {}",
+                block.index,
+                engine
+                    .block_hashes
+                    .get(&block.index)
+                    .cloned()
+                    .unwrap_or_default(),
+                certificate.block_hash
+            );
+            engine.block_hashes.remove(&block.index);
         }
         engine
             .block_hashes
@@ -3015,6 +3057,94 @@ mod tests {
         assert!(recovered.is_finalized(600, &block_hash));
     }
 
+    /// A node that prepared a different block at the same height must adopt a
+    /// verified certificate instead of rejecting it forever. This is the
+    /// liveness bug a four-validator local network reproduced: node-1 held a
+    /// prepare lock at height 1 while the other three committed a different
+    /// block, and it then refused every certificate and block-sync message.
+    #[test]
+    fn verified_certificate_supersedes_a_stale_prepare_lock() {
+        let (keygen, secret_keys) = engine_with_keys(&["v1", "v2", "v3", "v4"]);
+        let validator_keys: Vec<_> = keygen
+            .validator_pubkeys
+            .iter()
+            .map(|(id, key)| (id.clone(), key.clone()))
+            .collect();
+        let finality = LivePbftFinality::new(
+            "v1".to_string(),
+            validator_keys.clone(),
+            secret_keys["v1"].clone(),
+            keygen.validator_pubkeys["v1"].clone(),
+            None,
+        )
+        .unwrap();
+
+        // The node proposes, prepares and locks its own block at height 900.
+        let local_block = signed_block(&keygen, &secret_keys, 900, "h899");
+        let local_hash = local_block.compute_hash();
+        finality.receive_proposal(&local_block).unwrap();
+        for validator_id in ["v2", "v3"] {
+            let signature = signed_vote_for_hash(
+                &secret_keys,
+                PbftPhase::Prepare,
+                900,
+                &local_hash,
+                validator_id,
+            );
+            finality
+                .receive_vote(
+                    PbftPhase::Prepare,
+                    900,
+                    &local_hash,
+                    validator_id,
+                    &signature,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            finality.engine.lock().block_state(900),
+            Some(PbftBlockState::Prepared),
+            "the local block must be prepared before the scenario is meaningful"
+        );
+        assert!(
+            finality.has_prepare_lock(900),
+            "preparing the local block must persist its prepare lock"
+        );
+
+        // The rest of the network commits a different block at the same height.
+        let certified_block = signed_block(&keygen, &secret_keys, 900, "h899-alternate");
+        let certified_hash = certified_block.compute_hash();
+        assert_ne!(certified_hash, local_hash);
+        let certificate = PbftFinalityCertificate {
+            block_height: 900,
+            block_hash: certified_hash.clone(),
+            committee_hash: pbft_committee_hash(&validator_keys).unwrap(),
+            commit_signatures: ["v2", "v3", "v4"]
+                .into_iter()
+                .map(|id| PbftCommitSignature {
+                    validator_id: id.to_string(),
+                    signature: signed_vote_for_hash(
+                        &secret_keys,
+                        PbftPhase::Commit,
+                        900,
+                        &certified_hash,
+                        id,
+                    ),
+                })
+                .collect(),
+        };
+
+        finality
+            .accept_finality_certificate(&certified_block, certificate, &validator_keys)
+            .expect("a verified certificate must supersede a stale prepare lock");
+        assert!(finality.is_finalized(900, &certified_hash));
+        assert!(
+            !finality.has_prepare_lock(900),
+            "the superseded lock must be cleared, not left to block the next height"
+        );
+        assert!(finality.prepared_proposal(900).is_none());
+    }
+
     #[test]
     fn live_pbft_requires_both_validator_count_and_stake_quorums() {
         let (mut engine, secret_keys) = engine_with_keys(&["v1", "v2", "v3", "v4"]);
@@ -3707,7 +3837,10 @@ mod tests {
             "00000000000000000000000000000000000000000000000000000000deadbeef",
             "v3",
         );
-        engine.process_prepare(500, "v3", &forged).unwrap();
+        assert!(
+            engine.process_prepare(500, "v3", &forged).is_err(),
+            "a vote for another hash must be rejected outright"
+        );
 
         // Two honest prepares are not enough for a 2/3+1 quorum of 3.
         for id in ["v1", "v2"] {
@@ -3766,7 +3899,10 @@ mod tests {
                 "00000000000000000000000000000000000000000000000000000000feedface",
                 id,
             );
-            engine.process_prepare(600, id, &forged).unwrap();
+            assert!(
+                engine.process_prepare(600, id, &forged).is_err(),
+                "an equivocating vote must be rejected outright"
+            );
         }
         for id in ["v1", "v2", "v3", "v4"] {
             let vote = signed_vote(&engine, &secret_keys, PbftPhase::Prepare, 600, id);
