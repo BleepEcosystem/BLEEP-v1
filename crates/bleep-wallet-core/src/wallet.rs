@@ -5,9 +5,14 @@
 //! ## Key storage model
 //! ```text
 //! EncryptedWallet.signing_key  ← AES-256-GCM ciphertext of signing key
-//!                                Layout: ["BWK2" || salt(16) || nonce(12) ||
-//!                                         ciphertext || tag(16)]
+//!   BWK3 (current): ["BWK3" || version(1) || kdf(1) || m_cost(4) || t_cost(4) ||
+//!                    p_cost(4) || salt(16) || nonce(12) || ciphertext || tag(16)]
+//!   BWK2 (legacy):  ["BWK2" || salt(16) || nonce(12) || ciphertext || tag(16)]
 //! ```
+//!
+//! The Argon2id costs live in the ciphertext header, so raising them later does
+//! not strand existing wallets, and a file whose header asks for weaker (or
+//! absurdly expensive) costs is refused instead of honoured: see [`KdfParams`].
 //!
 //! `lock(sk, password)` encrypts; `unlock(password)` decrypts.
 //! Wallets without a signing key (legacy) remain functional for balance
@@ -28,9 +33,114 @@ use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
 use zeroize::{Zeroize, Zeroizing};
 
+/// Legacy ciphertext header: fixed Argon2id parameters, no stored costs.
 const ENCRYPTED_KEY_MAGIC: &[u8; 4] = b"BWK2";
+/// Current ciphertext header: the Argon2id cost parameters travel with the file,
+/// so a wallet written with today's costs can still be opened after they are
+/// raised, and a file written with weaker costs than the floor is rejected.
+const ENCRYPTED_KEY_MAGIC_V3: &[u8; 4] = b"BWK3";
+const ENCRYPTED_KEY_FORMAT_V3: u8 = 1;
+const KDF_ARGON2ID: u8 = 1;
 const ARGON2_SALT_LEN: usize = 16;
 const AES_GCM_NONCE_LEN: usize = 12;
+/// `"BWK3" || version(1) || kdf(1) || m_cost_kib(4) || t_cost(4) || p_cost(4)`
+const V3_KDF_HEADER_LEN: usize = 18;
+const AES_GCM_TAG_LEN: usize = 16;
+
+/// Argon2id cost parameters.
+///
+/// The defaults are the values BLEEP ships with; they are written into every
+/// `BWK3` ciphertext so decryption never has to guess. `MIN_*` is enforced both
+/// when writing and when reading, which is what stops a tampered header from
+/// downgrading an attacker-supplied file to a cheap key derivation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KdfParams {
+    /// Memory cost in kibibytes.
+    pub m_cost_kib: u32,
+    /// Iteration count.
+    pub t_cost: u32,
+    /// Parallelism (lanes).
+    pub p_cost: u32,
+}
+
+impl KdfParams {
+    /// OWASP-recommended Argon2id baseline: 19 MiB, 2 iterations, 1 lane.
+    pub const DEFAULT: Self = Self {
+        m_cost_kib: 19 * 1024,
+        t_cost: 2,
+        p_cost: 1,
+    };
+    /// Lowest memory cost accepted on read or write (19 MiB).
+    pub const MIN_M_COST_KIB: u32 = 19 * 1024;
+    /// Lowest iteration count accepted on read or write.
+    pub const MIN_T_COST: u32 = 2;
+    /// Highest memory cost accepted, so a hostile header cannot exhaust memory.
+    pub const MAX_M_COST_KIB: u32 = 1024 * 1024;
+    /// Highest iteration count accepted, so a hostile header cannot burn minutes.
+    pub const MAX_T_COST: u32 = 16;
+    /// Highest parallelism accepted.
+    pub const MAX_P_COST: u32 = 8;
+
+    /// Reject costs outside the accepted window.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.m_cost_kib < Self::MIN_M_COST_KIB {
+            return Err(format!(
+                "Argon2id memory cost {} KiB is below the {} KiB floor",
+                self.m_cost_kib,
+                Self::MIN_M_COST_KIB
+            ));
+        }
+        if self.m_cost_kib > Self::MAX_M_COST_KIB {
+            return Err(format!(
+                "Argon2id memory cost {} KiB is above the {} KiB ceiling",
+                self.m_cost_kib,
+                Self::MAX_M_COST_KIB
+            ));
+        }
+        if self.t_cost < Self::MIN_T_COST || self.t_cost > Self::MAX_T_COST {
+            return Err(format!(
+                "Argon2id iterations {} outside {}-{}",
+                self.t_cost,
+                Self::MIN_T_COST,
+                Self::MAX_T_COST
+            ));
+        }
+        if self.p_cost == 0 || self.p_cost > Self::MAX_P_COST {
+            return Err(format!(
+                "Argon2id parallelism {} outside 1-{}",
+                self.p_cost,
+                Self::MAX_P_COST
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Default for KdfParams {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// The costs recorded in a stored ciphertext blob.
+pub fn kdf_params_of(blob: &[u8]) -> Result<KdfParams, Box<dyn Error>> {
+    if blob.starts_with(ENCRYPTED_KEY_MAGIC_V3) {
+        if blob.len() < V3_KDF_HEADER_LEN + AES_GCM_NONCE_LEN + AES_GCM_TAG_LEN {
+            return Err("BWK3 wallet key blob is truncated".into());
+        }
+        let params = KdfParams {
+            m_cost_kib: u32::from_le_bytes(blob[6..10].try_into()?),
+            t_cost: u32::from_le_bytes(blob[10..14].try_into()?),
+            p_cost: u32::from_le_bytes(blob[14..18].try_into()?),
+        };
+        params.validate().map_err(Box::<dyn Error>::from)?;
+        Ok(params)
+    } else if blob.starts_with(ENCRYPTED_KEY_MAGIC) {
+        Ok(KdfParams::DEFAULT)
+    } else {
+        Err("Unrecognised wallet key format".into())
+    }
+}
 const LEGACY_DERIVATION_VERSION: u8 = 1;
 const MNEMONIC_DERIVATION_VERSION: u8 = 2;
 
@@ -264,12 +374,18 @@ fn is_dev_or_test_network(network: &str) -> bool {
     )
 }
 
-/// Derive an AES-256 key with Argon2id using a fresh per-wallet salt.
-fn derive_aes_key(password: &str, salt: &[u8]) -> Result<Zeroizing<[u8; 32]>, Box<dyn Error>> {
+/// Derive an AES-256 key with Argon2id using a fresh per-wallet salt and the
+/// costs stored alongside the ciphertext.
+fn derive_aes_key(
+    password: &str,
+    salt: &[u8],
+    params: KdfParams,
+) -> Result<Zeroizing<[u8; 32]>, Box<dyn Error>> {
     if password.is_empty() {
         return Err("Wallet password must not be empty".into());
     }
-    let params = Params::new(19 * 1024, 2, 1, Some(32))
+    params.validate().map_err(Box::<dyn Error>::from)?;
+    let params = Params::new(params.m_cost_kib, params.t_cost, params.p_cost, Some(32))
         .map_err(|error| std::io::Error::other(error.to_string()))?;
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut key = Zeroizing::new([0u8; 32]);
@@ -295,12 +411,23 @@ pub fn encrypt_key(
     password: &str,
     address: &str,
 ) -> Result<Vec<u8>, Box<dyn Error>> {
+    encrypt_key_with_params(plaintext, password, address, KdfParams::DEFAULT)
+}
+
+/// Encrypt with explicit Argon2id costs, recorded in the `BWK3` header.
+pub fn encrypt_key_with_params(
+    plaintext: &[u8],
+    password: &str,
+    address: &str,
+    params: KdfParams,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     if password.is_empty() {
         return Err("Wallet password must not be empty".into());
     }
+    params.validate().map_err(Box::<dyn Error>::from)?;
     let mut salt = [0u8; ARGON2_SALT_LEN];
     OsRng.fill_bytes(&mut salt);
-    let aes_key = derive_aes_key(password, &salt)?;
+    let aes_key = derive_aes_key(password, &salt, params)?;
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(aes_key.as_ref()));
     let mut nonce_bytes = [0u8; AES_GCM_NONCE_LEN];
     OsRng.fill_bytes(&mut nonce_bytes);
@@ -316,19 +443,24 @@ pub fn encrypt_key(
         )
         .map_err(|e| format!("AES-GCM encrypt failed: {}", e))?;
 
-    let mut out = Vec::with_capacity(
-        ENCRYPTED_KEY_MAGIC.len() + salt.len() + nonce_bytes.len() + ciphertext.len(),
-    );
-    out.extend_from_slice(ENCRYPTED_KEY_MAGIC);
+    let mut out = Vec::with_capacity(V3_KDF_HEADER_LEN + salt.len() + ciphertext.len());
+    out.extend_from_slice(ENCRYPTED_KEY_MAGIC_V3);
+    out.push(ENCRYPTED_KEY_FORMAT_V3);
+    out.push(KDF_ARGON2ID);
+    out.extend_from_slice(&params.m_cost_kib.to_le_bytes());
+    out.extend_from_slice(&params.t_cost.to_le_bytes());
+    out.extend_from_slice(&params.p_cost.to_le_bytes());
     out.extend_from_slice(&salt);
     out.extend_from_slice(&nonce_bytes);
     out.extend_from_slice(&ciphertext);
     Ok(out)
 }
 
-/// Decrypt a blob produced by `encrypt_key`.
+/// Decrypt a blob produced by `encrypt_key` or `encrypt_key_with_params`.
 ///
-/// Expects `nonce(12) || ciphertext || tag(16)` layout.
+/// `BWK3` blobs carry `version(1) || kdf(1) || m_cost(4) || t_cost(4) ||
+/// p_cost(4) || salt(16) || nonce(12) || ciphertext || tag(16)`; `BWK2` blobs are
+/// the older fixed-cost format and are still readable.
 pub fn decrypt_key(
     blob: &[u8],
     password: &str,
@@ -337,18 +469,39 @@ pub fn decrypt_key(
     if password.is_empty() {
         return Err("Wallet password must not be empty".into());
     }
-    let header_len = ENCRYPTED_KEY_MAGIC.len() + ARGON2_SALT_LEN + AES_GCM_NONCE_LEN;
-    if blob.len() < header_len + 16 || !blob.starts_with(ENCRYPTED_KEY_MAGIC) {
+    let (params, salt_start) = if blob.starts_with(ENCRYPTED_KEY_MAGIC_V3) {
+        if blob.len() < V3_KDF_HEADER_LEN + ARGON2_SALT_LEN + AES_GCM_NONCE_LEN + AES_GCM_TAG_LEN {
+            return Err("BWK3 wallet key blob is truncated".into());
+        }
+        if blob[4] != ENCRYPTED_KEY_FORMAT_V3 {
+            return Err(format!("Unsupported BWK3 header version {}", blob[4]).into());
+        }
+        if blob[5] != KDF_ARGON2ID {
+            // Unknown KDF ids must fail closed rather than silently fall back.
+            return Err(format!("Unsupported key derivation id {}", blob[5]).into());
+        }
+        let params = KdfParams {
+            m_cost_kib: u32::from_le_bytes(blob[6..10].try_into()?),
+            t_cost: u32::from_le_bytes(blob[10..14].try_into()?),
+            p_cost: u32::from_le_bytes(blob[14..18].try_into()?),
+        };
+        params.validate().map_err(Box::<dyn Error>::from)?;
+        (params, V3_KDF_HEADER_LEN)
+    } else if blob.starts_with(ENCRYPTED_KEY_MAGIC) {
+        (KdfParams::DEFAULT, ENCRYPTED_KEY_MAGIC.len())
+    } else {
         return Err("Invalid Argon2id wallet key format".into());
-    }
-    let salt_start = ENCRYPTED_KEY_MAGIC.len();
+    };
     let nonce_start = salt_start + ARGON2_SALT_LEN;
     let ciphertext_start = nonce_start + AES_GCM_NONCE_LEN;
+    if blob.len() < ciphertext_start + AES_GCM_TAG_LEN {
+        return Err("Invalid Argon2id wallet key format".into());
+    }
     let salt = &blob[salt_start..nonce_start];
     let nonce_bytes = &blob[nonce_start..ciphertext_start];
     let ciphertext = &blob[ciphertext_start..];
     let nonce = Nonce::from_slice(nonce_bytes);
-    let aes_key = derive_aes_key(password, salt)?;
+    let aes_key = derive_aes_key(password, salt, params)?;
     let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(aes_key.as_ref()));
 
     cipher
@@ -599,7 +752,8 @@ mod tests {
         let blob = encrypt_key(sk, pw, addr).unwrap();
         let out = decrypt_key(&blob, pw, addr).unwrap();
         assert_eq!(out.as_slice(), sk);
-        assert!(blob.starts_with(ENCRYPTED_KEY_MAGIC));
+        assert!(blob.starts_with(ENCRYPTED_KEY_MAGIC_V3));
+        assert_eq!(kdf_params_of(&blob).unwrap(), KdfParams::DEFAULT);
     }
 
     #[test]
@@ -631,7 +785,7 @@ mod tests {
         let addr = "BLEEP1test";
         let first = encrypt_key(b"same key", "password", addr).unwrap();
         let second = encrypt_key(b"same key", "password", addr).unwrap();
-        let salt_start = ENCRYPTED_KEY_MAGIC.len();
+        let salt_start = V3_KDF_HEADER_LEN;
         let salt_end = salt_start + ARGON2_SALT_LEN;
         assert_ne!(&first[salt_start..salt_end], &second[salt_start..salt_end]);
     }
@@ -768,5 +922,79 @@ mod tests {
         fs::write(&path, b"invalid json").unwrap();
 
         assert!(WalletManager::load_or_create_at(path).is_err());
+    }
+
+    #[test]
+    fn kdf_costs_are_stored_in_the_header_and_honoured() {
+        let sk = b"key material";
+        let addr = "BLEEP1kdfparams";
+        let params = KdfParams {
+            m_cost_kib: 24 * 1024,
+            t_cost: 3,
+            p_cost: 2,
+        };
+        let blob = encrypt_key_with_params(sk, "pw", addr, params).unwrap();
+        assert!(blob.starts_with(ENCRYPTED_KEY_MAGIC_V3));
+        assert_eq!(kdf_params_of(&blob).unwrap(), params);
+        assert_eq!(decrypt_key(&blob, "pw", addr).unwrap().as_slice(), sk);
+    }
+
+    #[test]
+    fn kdf_downgrade_in_the_header_is_refused() {
+        let sk = b"key material";
+        let addr = "BLEEP1downgrade";
+        let mut blob = encrypt_key(sk, "pw", addr).unwrap();
+        // Rewrite m_cost to 1 MiB: a hostile file must not make decryption cheap.
+        blob[6..10].copy_from_slice(&1024u32.to_le_bytes());
+        assert!(kdf_params_of(&blob).is_err());
+        assert!(decrypt_key(&blob, "pw", addr).is_err());
+    }
+
+    #[test]
+    fn kdf_ceiling_is_enforced_against_memory_exhaustion() {
+        let params = KdfParams {
+            m_cost_kib: KdfParams::MAX_M_COST_KIB + 1,
+            t_cost: 2,
+            p_cost: 1,
+        };
+        assert!(params.validate().is_err());
+        assert!(encrypt_key_with_params(b"k", "pw", "BLEEP1ceiling", params).is_err());
+    }
+
+    #[test]
+    fn unknown_kdf_id_fails_closed() {
+        let mut blob = encrypt_key(b"key material", "pw", "BLEEP1kdfid").unwrap();
+        blob[5] = 9;
+        assert!(decrypt_key(&blob, "pw", "BLEEP1kdfid").is_err());
+    }
+
+    #[test]
+    fn legacy_bwk2_blob_still_decrypts() {
+        let sk = b"legacy key material";
+        let addr = "BLEEP1legacy";
+        let password = "pw";
+        let mut salt = [0u8; ARGON2_SALT_LEN];
+        OsRng.fill_bytes(&mut salt);
+        let aes_key = derive_aes_key(password, &salt, KdfParams::DEFAULT).unwrap();
+        let cipher = Aes256Gcm::new(Key::<Aes256Gcm>::from_slice(aes_key.as_ref()));
+        let mut nonce_bytes = [0u8; AES_GCM_NONCE_LEN];
+        OsRng.fill_bytes(&mut nonce_bytes);
+        let ciphertext = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: sk,
+                    aad: addr.as_bytes(),
+                },
+            )
+            .unwrap();
+        let mut blob = Vec::new();
+        blob.extend_from_slice(ENCRYPTED_KEY_MAGIC);
+        blob.extend_from_slice(&salt);
+        blob.extend_from_slice(&nonce_bytes);
+        blob.extend_from_slice(&ciphertext);
+
+        assert_eq!(kdf_params_of(&blob).unwrap(), KdfParams::DEFAULT);
+        assert_eq!(decrypt_key(&blob, password, addr).unwrap().as_slice(), sk);
     }
 }
