@@ -46,9 +46,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::cross_shard_2pc::{
-    CommitPhase, CoordinatorStateSnapshot, TwoPhaseCommitCoordinator,
-};
+use crate::cross_shard_2pc::{CommitPhase, CoordinatorStateSnapshot, TwoPhaseCommitCoordinator};
 use crate::cross_shard_transaction::{
     CrossShardTransaction, CrossShardTransactionStatus, TransactionId,
 };
@@ -253,18 +251,18 @@ pub fn recover(
     if selected.is_empty() {
         return Ok(None);
     }
-    selected.sort_by_key(|record| phase_rank(record.snapshot.phase));
-
+    // Replay in append order: sorting by phase would hide exactly the defect this
+    // function is here to catch (a record that undoes a later decision).
     let first = selected.first().expect("non-empty");
     let last = selected.last().expect("non-empty");
 
     // Terminal decisions are final: a later record may repeat them, never leave
     // them, and an abort may not turn into a commit.
-    let mut previous_rank = 0u8;
+    let mut previous_rank: Option<u8> = None;
     let mut previous_status = CrossShardTransactionStatus::Pending;
     for record in &selected {
         let rank = phase_rank(record.snapshot.phase);
-        if rank < previous_rank {
+        if previous_rank.is_some_and(|previous| rank < previous) {
             return Err(format!(
                 "journal for {} moves backwards: phase {:?} after a later phase",
                 transaction.as_hex(),
@@ -279,7 +277,7 @@ pub fn recover(
                 record.snapshot.status
             ));
         }
-        previous_rank = rank;
+        previous_rank = Some(rank);
         previous_status = record.snapshot.status;
     }
 
@@ -325,10 +323,9 @@ pub fn recover_all(
 mod tests {
     use super::*;
     use crate::cross_shard_2pc::CommitPhase;
-    use crate::cross_shard_transaction::{
-        CrossShardTransactionStatus, PrepareVote, ShardId,
-    };
+    use crate::cross_shard_transaction::{CrossShardTransactionStatus, PrepareVote};
     use crate::shard_registry::EpochId;
+    use crate::shard_registry::ShardId;
     use std::collections::BTreeSet;
 
     fn transaction() -> CrossShardTransaction {
@@ -378,13 +375,18 @@ mod tests {
     fn crash_before_any_vote_recovers_in_preparing_phase() {
         let mut journal = MemoryCoordinatorJournal::new();
         let coordinator = TwoPhaseCommitCoordinator::new(transaction(), 100, 150);
-        journal.append(&CoordinatorJournalRecord::capture(&coordinator)).unwrap();
+        journal
+            .append(&CoordinatorJournalRecord::capture(&coordinator))
+            .unwrap();
 
         let recovered = recover(&journal.replay().unwrap(), transaction().id)
             .unwrap()
             .expect("record present");
         assert_eq!(recovered.phase, CommitPhase::PreparingPhase);
-        assert_eq!(recovered.lifecycle.status, CrossShardTransactionStatus::Pending);
+        assert_eq!(
+            recovered.lifecycle.status,
+            CrossShardTransactionStatus::Pending
+        );
         assert!(recovered.lifecycle.prepare_votes.is_empty());
         assert!(!recovered.is_terminal());
     }
@@ -393,7 +395,9 @@ mod tests {
     fn crash_mid_prepare_keeps_votes_and_allows_the_rest() {
         let mut journal = MemoryCoordinatorJournal::new();
         let mut coordinator = coordinator_at_prepare();
-        journal.append(&CoordinatorJournalRecord::capture(&coordinator)).unwrap();
+        journal
+            .append(&CoordinatorJournalRecord::capture(&coordinator))
+            .unwrap();
 
         // Crash here: the second vote never arrived.
         let mut recovered = recover(&journal.replay().unwrap(), transaction().id)
@@ -414,7 +418,9 @@ mod tests {
     fn crash_after_ready_to_commit_completes_the_commit() {
         let mut journal = MemoryCoordinatorJournal::new();
         let mut coordinator = coordinator_ready_to_commit();
-        journal.append(&CoordinatorJournalRecord::capture(&coordinator)).unwrap();
+        journal
+            .append(&CoordinatorJournalRecord::capture(&coordinator))
+            .unwrap();
 
         let mut recovered = recover(&journal.replay().unwrap(), transaction().id)
             .unwrap()
@@ -438,7 +444,9 @@ mod tests {
         let mut coordinator = coordinator_ready_to_commit();
         // Write-ahead: the decision is journaled before any COMMIT is sent.
         coordinator.execute_commit().unwrap();
-        journal.append(&CoordinatorJournalRecord::capture(&coordinator)).unwrap();
+        journal
+            .append(&CoordinatorJournalRecord::capture(&coordinator))
+            .unwrap();
 
         let mut recovered = recover(&journal.replay().unwrap(), transaction().id)
             .unwrap()
@@ -451,7 +459,9 @@ mod tests {
         );
 
         recover_into_receipts(&mut recovered);
-        journal.append(&CoordinatorJournalRecord::capture(&recovered)).unwrap();
+        journal
+            .append(&CoordinatorJournalRecord::capture(&recovered))
+            .unwrap();
         let again = recover(&journal.replay().unwrap(), transaction().id)
             .unwrap()
             .expect("record present");
@@ -463,13 +473,20 @@ mod tests {
     fn crash_after_abort_stays_aborted() {
         let mut journal = MemoryCoordinatorJournal::new();
         let mut coordinator = coordinator_at_prepare();
-        coordinator.execute_abort("shard 1 rejected".to_string()).unwrap();
-        journal.append(&CoordinatorJournalRecord::capture(&coordinator)).unwrap();
+        coordinator
+            .execute_abort("shard 1 rejected".to_string())
+            .unwrap();
+        journal
+            .append(&CoordinatorJournalRecord::capture(&coordinator))
+            .unwrap();
 
         let mut recovered = recover(&journal.replay().unwrap(), transaction().id)
             .unwrap()
             .expect("record present");
-        assert_eq!(recovered.lifecycle.status, CrossShardTransactionStatus::AbortedPrepare);
+        assert_eq!(
+            recovered.lifecycle.status,
+            CrossShardTransactionStatus::AbortedPrepare
+        );
         assert!(recovered.is_terminal());
         assert_eq!(
             recovered.lifecycle.abort_reason.as_deref(),
@@ -500,7 +517,9 @@ mod tests {
         let path = directory.join("2pc.journal");
         let mut journal = FileCoordinatorJournal::open(&path).unwrap();
         let coordinator = coordinator_at_prepare();
-        journal.append(&CoordinatorJournalRecord::capture(&coordinator)).unwrap();
+        journal
+            .append(&CoordinatorJournalRecord::capture(&coordinator))
+            .unwrap();
         drop(journal);
 
         // Simulate a power loss mid-append: a half-written JSON line.
@@ -512,7 +531,9 @@ mod tests {
         let journal = FileCoordinatorJournal::open(&path).unwrap();
         let records = journal.replay().unwrap();
         assert_eq!(records.len(), 1, "torn tail must not be replayed");
-        let recovered = recover(&records, transaction().id).unwrap().expect("record present");
+        let recovered = recover(&records, transaction().id)
+            .unwrap()
+            .expect("record present");
         assert_eq!(recovered.phase, CommitPhase::PreparingPhase);
         assert_eq!(recovered.lifecycle.prepare_votes.len(), 1);
     }
@@ -524,12 +545,16 @@ mod tests {
         let coordinator = coordinator_ready_to_commit();
         {
             let mut journal = FileCoordinatorJournal::open(&path).unwrap();
-            journal.append(&CoordinatorJournalRecord::capture(&coordinator)).unwrap();
+            journal
+                .append(&CoordinatorJournalRecord::capture(&coordinator))
+                .unwrap();
         }
         let journal = FileCoordinatorJournal::open(&path).unwrap();
         let records = journal.replay().unwrap();
         assert_eq!(records.len(), 1);
-        let recovered = recover(&records, transaction().id).unwrap().expect("record present");
+        let recovered = recover(&records, transaction().id)
+            .unwrap()
+            .expect("record present");
         assert_eq!(recovered.phase, CommitPhase::ReadyToCommit);
         assert_eq!(recovered.transaction.id, coordinator.transaction.id);
         assert_eq!(recovered.timeout_height, 150);
@@ -555,7 +580,9 @@ mod tests {
         };
         let preparing = CoordinatorJournalRecord::capture(&coordinator_at_prepare());
 
-        let error = recover(&[terminal.clone(), preparing.clone()], transaction().id).unwrap_err();
+        let error = recover(&[terminal.clone(), preparing.clone()], transaction().id)
+            .err()
+            .expect("a backwards journal must be refused");
         assert!(
             error.contains("backwards") || error.contains("terminal"),
             "unexpected error: {error}"
@@ -566,7 +593,9 @@ mod tests {
     fn recover_all_handles_several_transactions() {
         let mut journal = MemoryCoordinatorJournal::new();
         journal
-            .append(&CoordinatorJournalRecord::capture(&coordinator_ready_to_commit()))
+            .append(&CoordinatorJournalRecord::capture(
+                &coordinator_ready_to_commit(),
+            ))
             .unwrap();
         let other = {
             let mut shards = BTreeSet::new();
@@ -574,7 +603,9 @@ mod tests {
             let tx = CrossShardTransaction::new(vec![1], shards, EpochId(6), 43).unwrap();
             TwoPhaseCommitCoordinator::new(tx, 200, 260)
         };
-        journal.append(&CoordinatorJournalRecord::capture(&other)).unwrap();
+        journal
+            .append(&CoordinatorJournalRecord::capture(&other))
+            .unwrap();
 
         let recovered = recover_all(&journal.replay().unwrap()).unwrap();
         assert_eq!(recovered.len(), 2);
