@@ -1214,3 +1214,25 @@ async fn index_routes_serve_status_and_block_queries() {
         .await;
     assert_eq!(response.status(), 404);
 }
+
+/// `/rpc/block/{id}` used to echo the path segment back as the hash with height 0,
+/// which told every caller that every block existed. Resolution must now be real:
+/// numeric ids are heights, other ids are hashes, and unknown ids resolve to nothing.
+#[test]
+fn block_lookup_resolves_height_and_hash_and_rejects_unknown_ids() {
+    let block = Block::new(1, Vec::new(), "genesis-hash".to_string());
+    let expected_hash = block.compute_hash();
+    let tx_pool = TransactionPool::new(10);
+    let mut chain = Blockchain::new(Block::genesis(), CoreBlockchainState::default(), tx_pool);
+    chain.chain.push_back(block);
+
+    let by_height = crate::lookup_block(&chain, "1").expect("lookup by height");
+    assert_eq!(by_height.index, 1);
+    assert_eq!(by_height.compute_hash(), expected_hash);
+
+    let by_hash = crate::lookup_block(&chain, &expected_hash).expect("lookup by hash");
+    assert_eq!(by_hash.index, 1);
+
+    assert!(crate::lookup_block(&chain, "9999").is_none());
+    assert!(crate::lookup_block(&chain, "not-a-height-or-hash").is_none());
+}
