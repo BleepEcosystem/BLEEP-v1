@@ -188,7 +188,12 @@ impl KeyBackend for SoftwareKeyBackend {
 /// silent downgrade into a startup error.
 pub fn hardware_custody_required() -> bool {
     std::env::var("BLEEP_WALLET_REQUIRE_HARDWARE_CUSTODY")
-        .map(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        })
         .unwrap_or(false)
 }
 

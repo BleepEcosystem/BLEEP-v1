@@ -89,7 +89,11 @@ impl BitcoinChainConfig {
     }
 
     /// Testnet/signet/regtest also use six confirmations by convention.
-    pub fn with_confirmations(network: BitcoinNetwork, checkpoint: BitcoinCheckpoint, n: u64) -> Self {
+    pub fn with_confirmations(
+        network: BitcoinNetwork,
+        checkpoint: BitcoinCheckpoint,
+        n: u64,
+    ) -> Self {
         Self {
             network,
             min_confirmations: n,
@@ -365,9 +369,9 @@ impl SourceChainVerifier for BitcoinSourceVerifier {
         }
         // Anchoring: the chain must start at the trusted checkpoint, otherwise a
         // valid-looking chain from an unrelated fork would be accepted.
-        let first = bitcoin_headers.first().ok_or_else(|| {
-            VerificationError::Malformed("empty header chain".into())
-        })?;
+        let first = bitcoin_headers
+            .first()
+            .ok_or_else(|| VerificationError::Malformed("empty header chain".into()))?;
         if first.hash() != self.config.checkpoint.block_hash {
             return Err(VerificationError::BrokenHeaderChain(format!(
                 "header chain does not start at the configured {} checkpoint (height {})",
@@ -606,7 +610,6 @@ mod tests {
             branch: branch_for(&ids, 1),
         };
         verifier.verify_tx_inclusion(&proof).unwrap();
-
     }
 
     #[test]

@@ -27,6 +27,10 @@ pub mod mpt;
 pub mod rlp;
 pub mod verification;
 
+pub use bitcoin::{
+    decode_compact_target, merkle_root, sha256d, verify_merkle_branch, BitcoinChainConfig,
+    BitcoinCheckpoint, BitcoinHeader, BitcoinNetwork, BitcoinSourceVerifier,
+};
 pub use evm_tx::{
     address_from_private_key, sign_digest, verify_secp256k1_signature, LegacyTx, TxSignError,
     Type2Tx,
@@ -34,10 +38,6 @@ pub use evm_tx::{
 pub use execution::{
     DestinationExecutor, EvmDestinationExecutor, EvmExecutorConfig, ExecutionError,
     ExecutionOutcome, ExecutionRequest, PrivateKeySigner, SecureSigner,
-};
-pub use bitcoin::{
-    decode_compact_target, merkle_root, sha256d, verify_merkle_branch, BitcoinChainConfig,
-    BitcoinCheckpoint, BitcoinHeader, BitcoinNetwork, BitcoinSourceVerifier,
 };
 pub use verification::{
     is_finalized, require_finalized, verify_bleep_tx_inclusion, verify_fulfill_event,
