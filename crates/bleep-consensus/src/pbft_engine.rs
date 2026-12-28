@@ -3673,6 +3673,126 @@ mod tests {
         assert!(engine.is_finalized(100));
     }
 
+    fn signed_vote_for_hash(
+        secret_keys: &HashMap<String, Vec<u8>>,
+        phase: PbftPhase,
+        height: u64,
+        block_hash: &str,
+        validator_id: &str,
+    ) -> Vec<u8> {
+        let message = pbft_vote_message(phase, height, block_hash, validator_id);
+        let secret_key =
+            sphincsshake256fsimple::SecretKey::from_bytes(secret_keys.get(validator_id).unwrap())
+                .unwrap();
+        sphincsshake256fsimple::detached_sign(&message, &secret_key)
+            .as_bytes()
+            .to_vec()
+    }
+
+    /// N=4 committee (quorum 3) with one Byzantine validator: the honest
+    /// quorum must still finalise, and the Byzantine vote must buy nothing.
+    #[test]
+    fn four_validator_committee_finalises_despite_one_byzantine_validator() {
+        let (mut engine, secret_keys) = engine_with_keys(&["v1", "v2", "v3", "v4"]);
+        assert_eq!(engine.quorum_size, 3, "N=4 quorum must be 3");
+
+        let block = signed_block(&engine, &secret_keys, 500, "h499");
+        engine.pre_prepare(500, &block).unwrap();
+
+        // v3 is Byzantine: it votes for a hash that is not the proposed block.
+        let forged = signed_vote_for_hash(
+            &secret_keys,
+            PbftPhase::Prepare,
+            500,
+            "00000000000000000000000000000000000000000000000000000000deadbeef",
+            "v3",
+        );
+        engine.process_prepare(500, "v3", &forged).unwrap();
+
+        // Two honest prepares are not enough for a 2/3+1 quorum of 3.
+        for id in ["v1", "v2"] {
+            let vote = signed_vote(&engine, &secret_keys, PbftPhase::Prepare, 500, id);
+            engine.process_prepare(500, id, &vote).unwrap();
+        }
+        assert_eq!(
+            engine.block_state(500),
+            Some(PbftBlockState::Proposed),
+            "2 of 4 votes must not reach a quorum of 3"
+        );
+        assert_eq!(
+            engine.prepare_vote_count(500),
+            2,
+            "the Byzantine vote for another hash must not be counted"
+        );
+
+        // The honest third vote prepares the block even though v3 never helps.
+        let vote = signed_vote(&engine, &secret_keys, PbftPhase::Prepare, 500, "v4");
+        engine.process_prepare(500, "v4", &vote).unwrap();
+        assert_eq!(engine.block_state(500), Some(PbftBlockState::Prepared));
+
+        // Commits: v1, v2, v4 commit; v3 stays silent.
+        for id in ["v1", "v2"] {
+            let vote = signed_vote(&engine, &secret_keys, PbftPhase::Commit, 500, id);
+            engine.process_commit(500, id, &vote).unwrap();
+        }
+        assert_eq!(
+            engine.block_state(500),
+            Some(PbftBlockState::Prepared),
+            "2 of 4 commit votes must not finalise"
+        );
+        let vote = signed_vote(&engine, &secret_keys, PbftPhase::Commit, 500, "v4");
+        engine.process_commit(500, "v4", &vote).unwrap();
+        assert_eq!(engine.block_state(500), Some(PbftBlockState::Committed));
+        assert!(engine.is_finalized(500));
+    }
+
+    /// N=7 committee (quorum 5) with two silent/Byzantine validators: exactly
+    /// 5 honest votes must still finalise, and 4 must not.
+    #[test]
+    fn seven_validator_committee_tolerates_two_byzantine_validators() {
+        let (mut engine, secret_keys) =
+            engine_with_keys(&["v1", "v2", "v3", "v4", "v5", "v6", "v7"]);
+        assert_eq!(engine.quorum_size, 5, "N=7 quorum must be 5");
+
+        let block = signed_block(&engine, &secret_keys, 600, "h599");
+        engine.pre_prepare(600, &block).unwrap();
+
+        // v6 and v7 equivocate for a different hash, which must be discarded.
+        for id in ["v6", "v7"] {
+            let forged = signed_vote_for_hash(
+                &secret_keys,
+                PbftPhase::Prepare,
+                600,
+                "00000000000000000000000000000000000000000000000000000000feedface",
+                id,
+            );
+            engine.process_prepare(600, id, &forged).unwrap();
+        }
+        for id in ["v1", "v2", "v3", "v4"] {
+            let vote = signed_vote(&engine, &secret_keys, PbftPhase::Prepare, 600, id);
+            engine.process_prepare(600, id, &vote).unwrap();
+        }
+        assert_eq!(
+            engine.block_state(600),
+            Some(PbftBlockState::Proposed),
+            "4 of 7 votes must not reach a quorum of 5"
+        );
+
+        let vote = signed_vote(&engine, &secret_keys, PbftPhase::Prepare, 600, "v5");
+        engine.process_prepare(600, "v5", &vote).unwrap();
+        assert_eq!(engine.block_state(600), Some(PbftBlockState::Prepared));
+
+        for id in ["v1", "v2", "v3", "v4"] {
+            let vote = signed_vote(&engine, &secret_keys, PbftPhase::Commit, 600, id);
+            engine.process_commit(600, id, &vote).unwrap();
+        }
+        assert_eq!(engine.block_state(600), Some(PbftBlockState::Prepared));
+        let vote = signed_vote(&engine, &secret_keys, PbftPhase::Commit, 600, "v5");
+        engine.process_commit(600, "v5", &vote).unwrap();
+        assert_eq!(engine.block_state(600), Some(PbftBlockState::Committed));
+        assert!(engine.is_finalized(600));
+    }
+
     #[test]
     fn test_pbft_unknown_validator_vote_ignored() {
         let (mut engine, secret_keys) = engine_with_keys(&["v1", "v2", "v3"]);

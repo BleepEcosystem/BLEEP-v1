@@ -391,7 +391,8 @@ impl MessageProtocol {
                 .await?;
         } else {
             self.peer_manager.refresh_peer_addr(&remote.node_id, addr);
-            self.invalidate_session(&remote.node_id);
+            // See `handle_incoming`: `initiate_session` replaces the key below,
+            // so invalidating first only creates a window for dropped gossip.
         }
         let ciphertext = self.initiate_session(&remote.node_id, &remote.kyber_pubkey)?;
         Self::write_wire(
@@ -641,7 +642,11 @@ impl MessageProtocol {
                 } else {
                     self.peer_manager
                         .refresh_peer_addr(&hello.node_id, listen_addr);
-                    self.invalidate_session(&hello.node_id);
+                    // Deliberately not invalidating the existing session here:
+                    // `accept_session` below replaces it atomically, and removing
+                    // it first opens a window in which concurrent gossip drops
+                    // messages for lack of a session (reconnect storms made that
+                    // window permanent and stalled consensus).
                 }
                 Self::write_wire(
                     &mut stream,
