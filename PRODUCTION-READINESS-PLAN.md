@@ -44,6 +44,48 @@ The register's "Partially Implemented" label conflates two very different situat
 
 ---
 
+## 2b. Findings from the first real multi-validator run (2026-12-28)
+
+The harness was run against the published release build `279577b4` (rustc 1.98.1,
+built 2026-12-18) fetched from the `bin-artifacts` branch, three validators, loopback.
+
+**What works.** Keys, pinned registry, shared JWT, genesis prefund and P2P mesh come
+up from one command. PBFT runs the full path — pre-prepare → PREPARED (3 votes,
+stake 3,000,000/3,000,000) → COMMITTED and finalised — with proposer rotation
+("Skipping slot; selected proposer is another validator") and an extended STARK
+proof generated per block (24–27 KB, 1–25 ms). Three independent processes reached
+height 47 in roughly 45 seconds, all reporting the same tip hash. That is the
+cross-process agreement evidence the capability register has been missing.
+
+**Finding F1 — `/rpc/block/{id}` was a stub.** It echoed the path segment back as
+the block hash with `height: 0`, so every block "existed" and no consumer could
+distinguish a hit from a miss. Fixed in this commit: numeric ids resolve as heights,
+other ids as hashes, misses return 404, and `verify_localnet.py` now fails if an
+endpoint returns the requested height as the hash.
+
+**Finding F2 — a single validator restart permanently halts finality.** Reproduced
+twice, at height 47 (view change enabled) and at height 13 (view change disabled),
+so the view-change flag is not the cause:
+
+```
+PBFT: Pre-prepare block 14 view=0 quorum_needed=3     (node-1, node-2)
+PBFT: Block 14 reached PREPARED state (3 votes ...)   (node-1, node-2)
+                                                      ... and nothing further
+```
+The restarted node reconnects (`Peer status changed`, peer count back to 2) but
+never logs a pre-prepare or a vote: it does not re-enter the consensus round. The
+surviving validators prepare every height forever and never commit, because at N=3
+the commit quorum is 3 of 3. Network death, not degradation, from one restart.
+
+**Finding F3 — N=3 tolerates zero faults.** `quorum_needed=3` with three validators
+means any single fault halts the network by construction. Operators must run N≥4;
+the N=4 fault-tolerance test is the first task of tranche 1.
+
+**Caveat that must be closed first.** These results come from the December release
+build, not from current `main`. Before any of this becomes a register row, re-run
+`make localnet` on a build of the current commit — the harness is one command, and
+the finding is only actionable if it still reproduces.
+
 ## 3. Tranches
 
 Each tranche is independently mergeable, CI-proven, and leaves the tree green.

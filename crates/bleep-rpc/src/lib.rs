@@ -757,6 +757,17 @@ struct MintResp {
 }
 
 #[derive(Serialize)]
+/// Resolve a `/rpc/block/{id}` path segment against the canonical chain.
+///
+/// A numeric id is a height; anything else is a block hash. Split out from the
+/// route so the resolution rules are unit-testable without a running server.
+fn lookup_block(chain: &Blockchain, id: &str) -> Option<bleep_core::block::Block> {
+    match id.parse::<u64>() {
+        Ok(height) => chain.get_block_by_index(height),
+        Err(_) => chain.get_block_by_hash(id),
+    }
+}
+
 struct BlockResp {
     height: u64,
     hash: String,
@@ -2594,15 +2605,45 @@ fn chain_query_routes(
         });
 
     // GET /rpc/block/{id}
+    //
+    // `id` is a height when it parses as an unsigned integer, otherwise a block
+    // hash. A miss is a 404 rather than a zero-filled placeholder: a consumer has
+    // to be able to tell "no such block" from "block 0", and echoing the path
+    // segment back as a hash told every caller that every block existed.
     let block_by_id = warp::path!("rpc" / "block" / String)
         .and(warp::get())
-        .map(|id: String| {
-            warp::reply::json(&BlockResp {
-                height: 0,
-                hash: id,
-                tx_count: 0,
-                epoch: 0,
-            })
+        .and(with_rpc_state(rpc.clone()))
+        .map(|id: String, st: RpcState| -> Box<dyn warp::Reply + Send> {
+            let Some(blockchain) = &st.blockchain else {
+                let body = serde_json::json!({"error": "blockchain not attached"});
+                return Box::new(warp::reply::with_status(
+                    warp::reply::json(&body),
+                    warp::http::StatusCode::SERVICE_UNAVAILABLE,
+                ));
+            };
+            let block = match blockchain.read() {
+                Ok(chain) => lookup_block(&chain, &id),
+                Err(_) => {
+                    let body = serde_json::json!({"error": "blockchain lock poisoned"});
+                    return Box::new(warp::reply::with_status(
+                        warp::reply::json(&body),
+                        warp::http::StatusCode::SERVICE_UNAVAILABLE,
+                    ));
+                }
+            };
+            let Some(block) = block else {
+                let body = serde_json::json!({"error": format!("block {id} not found")});
+                return Box::new(warp::reply::with_status(
+                    warp::reply::json(&body),
+                    warp::http::StatusCode::NOT_FOUND,
+                ));
+            };
+            Box::new(warp::reply::json(&BlockResp {
+                height: block.index,
+                hash: block.compute_hash(),
+                tx_count: block.transactions.len(),
+                epoch: block.epoch_id,
+            }))
         });
 
     // ── Sprint 5: GET /rpc/state/{address} ───────────────────────────────────

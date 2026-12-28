@@ -96,6 +96,14 @@ def main(argv: list[str]) -> int:
             if not block_hash:
                 failures.append(f"node-{index} returned an empty hash for block {agreed_height}")
                 continue
+            # Guard against an endpoint that echoes the path segment back instead of
+            # resolving it: builds before the lookup fix returned the height as the hash.
+            if block_hash == str(agreed_height):
+                failures.append(
+                    f"node-{index} returned the requested height as the block hash "
+                    f"({block_hash!r}) — /rpc/block/{{id}} did not resolve the block"
+                )
+                continue
             hashes[index] = block_hash
 
     if hashes:

@@ -98,6 +98,20 @@ per-node `node.env` files and `layout.env` (which contains the shared JWT secret
 A failure prints one `FAIL` line per problem and exits 1. Disagreement is
 reported with the per-node hash prefixes, so a forked validator is obvious.
 
+## Observed behaviour to expect
+
+Measured on the release build `279577b4` (2026-12-18), three validators, loopback:
+
+| Observation | Meaning |
+|---|---|
+| Heights advance about one block per second with an extended STARK proof per block (24–27 KB) | The happy path is real: PBFT commit, proposer rotation and proof generation all run |
+| `quorum_needed=3` at N=3 | The network tolerates **zero** faults by construction; run N≥4 for fault tolerance |
+| A validator restart halts finality permanently (prepared, never committed; the restarted node re-enters no round) | Known defect, reproduced with view change on and off — see `PRODUCTION-READINESS-PLAN.md`, finding F2 |
+| `/rpc/block/{height}` on builds before the lookup fix returns the height as the hash | `verify` now fails on this signature instead of passing |
+
+Run `scripts/devnet/localnet.sh verify` after any change to consensus or state; it is
+the cheapest way to catch a finality regression.
+
 ## Limitations
 
 - Loopback only. Cross-host runs need `--p2p-port`/`--rpc-port` remapping, real

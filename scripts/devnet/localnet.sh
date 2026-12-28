@@ -191,8 +191,10 @@ BLEEP_JWT_SECRET=$LAYOUT_JWT_SECRET
 BLEEP_VALIDATOR_REGISTRY_SNAPSHOT=$BASE_DIR/validators.registry
 BLEEP_VALIDATOR_REGISTRY_SHA256=$LAYOUT_REGISTRY_SHA
 BLEEP_GENESIS_PREFUND_FILE=$BASE_DIR/genesis-prefund.json
+# View change stays off: enabling it currently freezes finality after a validator
+# restart (votes never reach quorum; observed 2026-12-28, see the findings section of
+# PRODUCTION-READINESS-PLAN.md). Pass --set BLEEP_ENABLE_VIEW_CHANGE=true to study it.
 BLEEP_FAUCET_ENABLED=false
-BLEEP_ENABLE_VIEW_CHANGE=true
 BLEEP_SNAPSHOT_INTERVAL=200
 BLEEP_SNAPSHOT_RETAIN=3
 EOF
