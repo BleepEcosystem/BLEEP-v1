@@ -696,10 +696,18 @@ impl MessageProtocol {
             return Err(P2PError::AuthenticationFailed);
         }
 
-        // Verify and decrypt
+        // Verify and decrypt.
+        //
+        // A decryption failure does **not** invalidate the session. During a
+        // reconnect both sides replace their key within milliseconds, so a
+        // message sealed just before the swap is expected to fail; dropping the
+        // session on that failure made the two sides tear each other's keys down
+        // in a loop ("Message decryption failed" -> reconnect -> repeat) and
+        // starved the consensus gossip of any working session. The next handshake
+        // replaces the key anyway, and the peer manager already scores failures.
         let plaintext = self.open_message(&msg, &sender_pk).await.inspect_err(|e| {
             if matches!(e, P2PError::DecryptionFailed) {
-                self.invalidate_session(&sender_id);
+                warn!(peer = %sender_id, "Session decryption failed; keeping the session for the next handshake");
             }
             self.peer_manager.record_failure(&sender_id);
         })?;

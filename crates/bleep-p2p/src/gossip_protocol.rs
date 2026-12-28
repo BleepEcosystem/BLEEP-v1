@@ -89,7 +89,7 @@ const SESSION_REPAIR_COOLDOWN: Duration = Duration::from_secs(5);
 /// Cap on a single repair attempt. A reachable local peer completes the
 /// handshake in about a millisecond; an unreachable one must not stall the
 /// broadcast path (or a benchmark) for the full connect timeout.
-const SESSION_REPAIR_TIMEOUT: Duration = Duration::from_millis(250);
+const SESSION_REPAIR_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl GossipProtocol {
     pub fn new(
@@ -271,33 +271,36 @@ impl GossipProtocol {
                         warn!(peer = %peer_id, "Gossip: no session, repair cooling down; dropping");
                         return false;
                     }
-                    match timeout(
-                        SESSION_REPAIR_TIMEOUT,
-                        message_protocol.establish_outbound(addr),
-                    )
-                    .await
-                    {
-                        Ok(Ok(repaired)) => {
-                            info!(peer = %repaired, addr = %addr, "Gossip: session repaired");
+                    // Repair in the background and drop this message: the
+                    // handshake costs milliseconds to seconds (SPHINCS+ proofs)
+                    // and must not stall the broadcast path. Consensus messages
+                    // are retransmitted, so the next attempt finds the session.
+                    let repair_peer = peer_id.clone();
+                    let repair_protocol = Arc::clone(&message_protocol);
+                    tokio::spawn(async move {
+                        match timeout(
+                            SESSION_REPAIR_TIMEOUT,
+                            repair_protocol.establish_outbound(addr),
+                        )
+                        .await
+                        {
+                            Ok(Ok(repaired)) => {
+                                info!(peer = %repaired, addr = %addr, "Gossip: session repaired");
+                            }
+                            Ok(Err(error)) => {
+                                warn!(peer = %repair_peer, addr = %addr, %error, "Gossip: session repair failed");
+                            }
+                            Err(_) => {
+                                warn!(
+                                    peer = %repair_peer,
+                                    addr = %addr,
+                                    timeout_ms = SESSION_REPAIR_TIMEOUT.as_millis() as u64,
+                                    "Gossip: session repair timed out"
+                                );
+                            }
                         }
-                        Ok(Err(error)) => {
-                            warn!(peer = %peer_id, addr = %addr, %error, "Gossip: session repair failed");
-                            return false;
-                        }
-                        Err(_) => {
-                            warn!(
-                                peer = %peer_id,
-                                addr = %addr,
-                                timeout_ms = SESSION_REPAIR_TIMEOUT.as_millis() as u64,
-                                "Gossip: session repair timed out"
-                            );
-                            return false;
-                        }
-                    }
-                    if !message_protocol.has_session(&peer_id) {
-                        warn!(peer = %peer_id, "Gossip: session still missing after repair");
-                        return false;
-                    }
+                    });
+                    return false;
                 }
                 let Some(addr) = peer_manager.get_peer_addr(&peer_id) else {
                     return false;
