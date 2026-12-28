@@ -244,7 +244,7 @@ pub fn recover(
     records: &[CoordinatorJournalRecord],
     transaction: TransactionId,
 ) -> Result<Option<TwoPhaseCommitCoordinator>, String> {
-    let mut selected: Vec<&CoordinatorJournalRecord> = records
+    let selected: Vec<&CoordinatorJournalRecord> = records
         .iter()
         .filter(|record| record.transaction_id() == transaction)
         .collect();
