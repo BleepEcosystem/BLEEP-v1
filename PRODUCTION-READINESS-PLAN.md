@@ -1,0 +1,157 @@
+# BLEEP Production-Readiness Program
+
+**Created:** 2026-12-28 · **Baseline:** `main` @ `58d1b35` (contains PR #19, merge `20256a0`)
+**Scope:** turn every "partially implemented" capability in `docs/CAPABILITY_STATUS.md` into a verified, production-grade module, wired end to end.
+**Posture:** tranche by tranche, each one merged only when CI proves it. No capability is relabelled "implemented" on the strength of a design document.
+
+---
+
+## 1. What "production grade" means here
+
+A module is production grade only when **all** of the following hold:
+
+| # | Requirement | Evidence |
+|---|---|---|
+| 1 | No stubs, shims or `todo!()` on any live path | `scripts/check_no_stub_verifiers.sh`, review |
+| 2 | Every public entry point returns typed errors; no panics on input | unit + fuzz tests |
+| 3 | Persistence is atomic, fsync'd, permission-restricted, and versioned | tests for corruption/truncation/tamper |
+| 4 | Failure modes are exercised, not assumed | fault-injection tests (partition, restart, corruption) |
+| 5 | Wired into the node lifecycle, not just callable | integration test through `bleep_node` |
+| 6 | Observable: health/metrics/audit trail for the module's decisions | RPC + log assertions |
+| 7 | Documented at the same commit, with limitations stated | BPDS doc + capability row |
+| 8 | Cross-node correctness where the module touches consensus/state | multi-validator localnet evidence |
+
+Requirement 8 is the one the project has never been able to demonstrate. It is why tranche 0 exists.
+
+---
+
+## 2. Audit correction: code gaps versus evidence gaps
+
+The register's "Partially Implemented" label conflates two very different situations. Verified against the source at the baseline commit:
+
+| Capability | Register label | What the code actually shows | Real gap |
+|---|---|---|---|
+| Wallet and key management | Partially Implemented | Argon2id (19 MiB, t=2) → AES-256-GCM with the address as AAD, `BWK2` magic, atomic temp+fsync+rename, 0700 dir / 0600 file, symlink rejection, derivation-version validation, `Zeroizing` throughout, legacy-format migration | **Review + custody**: no HSM/PKCS#11 backend, no operational key ceremony, no independent review. Not a code hole. |
+| PBFT and PoS consensus | Partially Implemented | 3,681-line PBFT engine, view change, finality gadget, slashing engine, chaos engine (504 lines), safety invariants (326 lines), committee snapshot and vote gossip wired in `src/node/mod.rs` | **Evidence**: no multi-process or multi-host agreement run ever recorded |
+| Cross-shard 2PC and recovery | Partially Implemented | `cross_shard_2pc.rs`, locking, recovery, rollback engine, staged-clone commits, per-shard slashing | **Evidence + crash matrix**: restart mid-commit is untested outside unit scope |
+| Shard state projection | Partially Implemented | Typed `ShardTransfer`, u128 money, snapshot v2, staging | **Architecture**: projection ≠ `StateManager`; two representations of value |
+| BLEEP Connect EVM verification | Partially Implemented | Header-chain, tx-inclusion, receipt-inclusion, `BleepFulfill` event verification, `SourceChainVerifier` trait, fail-closed default | **Coverage**: only EVM and BLEEP verifiers exist; 16 declared chain IDs have none |
+| BIP documentation process | Partially Implemented | Templates and drafts present | **Ratification**: owner assignment and review |
+| Documentation checks | Partially Implemented | Local checker + CI workflow; 125 files, 53 BPDS, 373 links green | **External links / technical claim review** |
+| Execution-validity STARK | **Planned** | 48-column AIR proves bounded metadata only | **Research**: a validity circuit does not exist |
+
+**Consequence for the program:** three of the eight "partials" are review/evidence work, not implementation. The genuinely missing code is non-EVM verifiers, full-state sharding, an execution-validity circuit, and HSM custody.
+
+---
+
+## 3. Tranches
+
+Each tranche is independently mergeable, CI-proven, and leaves the tree green.
+
+### Tranche 0 — Multi-validator evidence (this commit)
+
+| Deliverable | Status |
+|---|---|
+| `scripts/devnet/localnet.sh`: `up`/`down`/`status`/`verify`/`logs`/`reset`/`env` for an N-validator loopback network with per-validator PQ keys, pinned registry, shared JWT secret, derived genesis prefund | **Done** |
+| `scripts/devnet/verify_localnet.py`: liveness, peer mesh, block production, cross-node block-hash agreement | **Done** |
+| Runbook `docs/07-operations/localnet.md` | **Done** |
+| Exercised in this environment against a mock node harness: `up` (3 nodes), `status`, agreement pass, disagreement **fail**, stopped-network **fail**, `down`, `reset` | **Done** (mocks, not a real build — see §6) |
+
+**Acceptance for closing tranche 0:** one CI job runs `localnet.sh up --validators 4 && verify && down` against the release binary built in that job.
+
+### Tranche 1 — Consensus evidence and partition behaviour
+
+- Wire `localnet.sh verify` into CI as a required check (4 validators).
+- Add `localnet.sh chaos`: kill one validator, assert the remaining 2/3 continue to finalise; restart it, assert it re-syncs to the same tip hash.
+- Re-enable the orphaned `crates/bleep-consensus/src/integration_tests.rs` (currently marked "does not compile today") or delete it and replace it with scenarios that do.
+- Publish a finality report artefact per run: heights, view-change counts, agreement hashes, restart recovery time.
+
+**Definition of done:** partition and restart scenarios pass deterministically in CI; the register's consensus row can cite a run ID.
+
+### Tranche 2 — State and sharding
+
+- Decide the single source of truth for value: full `StateManager` per shard, or the projection with a documented reconciliation boundary.
+- Crash matrix for cross-shard 2PC: kill at every prepare/commit/persist step, restart, assert exactly-once effect and no partial application.
+- Wire `crates/bleep-state/src/tests.rs` (currently unwired) or fold it into the module tree.
+- Snapshot upgrade path: v1 → v2 migration or an explicit, tested refusal.
+
+**Definition of done:** crash matrix green; one representation of value; recovery documented with observed timings.
+
+### Tranche 3 — Interop coverage
+
+- Bitcoin SPV verifier (header chain + Merkle inclusion) using existing `sha2` — no new dependency.
+- Cosmos/Tendermint light-client verifier and Solana signature verification — **requires `ed25519-dalek`** (dependency decision, §5).
+- Relayer/executor liveness: heartbeat expiry, intent timeout, execution-proof rejection paths.
+- Replace the "fails closed" default with an explicit per-chain support matrix that the RPC reports.
+
+**Definition of done:** every declared chain ID is either verified with tests or explicitly marked unsupported and rejected at admission with a typed error.
+
+### Tranche 4 — Wallet, custody and key management
+
+- PKCS#11 provider behind a `KeyBackend` trait (software keystore behind the same trait) — **dependency decision**.
+- Argon2id parameter calibration recorded in the keystore header so parameters can be raised without breaking old files.
+- Operational key ceremony script: offline keygen, quorum-split admin keys, documented rotation.
+- Independent review checklist for the crypto path.
+
+### Tranche 5 — Zero knowledge
+
+- Either implement an execution-validity circuit for a restricted, explicitly enumerated instruction subset, or formalise the current claim as "metadata proof" everywhere (docs and RPC already say so; the register, README and marketing must match).
+- Recommendation: ship the restricted circuit for transfers only (balance conservation + non-negativity + signature commitment), which is provable with the existing 48-column AIR framework and honestly describable.
+
+### Tranche 6 — Process and documentation
+
+- Ratify the BIP process: named owner, reviewers, acceptance criteria.
+- Re-verify every register row against a clean checkout; drop stale labels (§2 shows three).
+- Refresh `DEAD_CODE_DISPOSITIONS.md`; decide the archived governance code.
+
+### Tranche 7 — Public testnet
+
+- Genesis ceremony automation (`scripts/public_genesis_ceremony.py` hardened, reproducible, hash-published).
+- Validator admission runbook, monitoring dashboards, incident response drill.
+- External audit engagement (cannot be produced by this workspace — see §6).
+
+---
+
+## 4. Verification matrix
+
+| Tranche | Proved by CI | Requires a human | Cannot be proved here |
+|---|---|---|---|
+| 0 | `up`/`verify` against a real build | cross-host run | internet-scale timing |
+| 1 | partition/restart scenarios | adversarial review | long soak (hours) |
+| 2 | crash matrix, invariants | failure-mode review | disk/OS-level fault injection |
+| 3 | per-chain verifier vectors | live-chain integration | mainnet reorg behaviour |
+| 4 | keystore tests, backend trait | HSM hardware test | vendor HSM validation |
+| 5 | proof verification tests | cryptographic review | soundness proof |
+| 6 | docs gates | maintainer ratification | — |
+| 7 | ceremony reproducibility | operations drill | public network behaviour |
+
+---
+
+## 5. Decisions required
+
+1. **Dependency policy.** Tranches 3 and 4 need crates that are *not* in `Cargo.lock` (`ed25519-dalek`, `pkcs11`). Everything currently in use is already locked; adding these is a supply-chain decision, not a technical one.
+2. **ZK scope.** Restricted execution-validity circuit (recommended) versus formally narrowing every public claim.
+3. **Custody target.** Software keystore only, PKCS#11 (HSM), or both behind one trait.
+4. **Chain priority** for tranche 3: Bitcoin SPV first (no new dependency) or Cosmos/Solana first (needs `ed25519`).
+5. **Testnet timing**, because tranche 7 gates every "usable network" claim.
+
+---
+
+## 6. What this workspace cannot deliver
+
+| Item | Why | Substitute |
+|---|---|---|
+| Independent third-party audit | Requires an external firm | Documented scope, threat model, and a review-ready evidence pack |
+| Multi-host network evidence | Single sandbox, no orchestration budget | `localnet.sh` + CI job (tranche 0/1) that anyone can reproduce on real hosts |
+| Live foreign-chain integration | No egress to those chains | Static verifier vectors + fail-closed defaults |
+| Hardware HSM validation | No device | Backend trait + software implementation, HSM-ready |
+| Long-running soak (hours) | Session limits | Seeded, deterministic scenario matrices; CI nightly job |
+| Compilation feedback faster than CI | No registry access in this sandbox | Small tranches, clippy-clean review, `scripts/offline_typecheck/` for critical modules |
+
+---
+
+## 7. Sequencing recommendation
+
+Tranche 0 (done) → 1 (evidence, cheapest credibility) → 2 (state correctness) → 3 (interop breadth) → 4 (custody) → 6 (process, parallel throughout) → 5 (ZK, research-heavy) → 7 (testnet, after 1–4 are green).
+
+The register's "partially implemented" list collapses fastest under tranches 0–2: those are evidence and correctness, and they cost weeks, not quarters.
