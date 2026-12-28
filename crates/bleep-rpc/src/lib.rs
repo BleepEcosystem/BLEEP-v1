@@ -756,7 +756,6 @@ struct MintResp {
     status: String,
 }
 
-#[derive(Serialize)]
 /// Resolve a `/rpc/block/{id}` path segment against the canonical chain.
 ///
 /// A numeric id is a height; anything else is a block hash. Split out from the
@@ -768,6 +767,7 @@ fn lookup_block(chain: &Blockchain, id: &str) -> Option<bleep_core::block::Block
     }
 }
 
+#[derive(Serialize)]
 struct BlockResp {
     height: u64,
     hash: String,
