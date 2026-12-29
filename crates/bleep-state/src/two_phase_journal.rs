@@ -532,7 +532,7 @@ mod tests {
     #[test]
     fn crash_mid_prepare_keeps_votes_and_allows_the_rest() {
         let mut journal = MemoryCoordinatorJournal::new();
-        let mut coordinator = coordinator_at_prepare();
+        let coordinator = coordinator_at_prepare();
         journal
             .append(&CoordinatorJournalRecord::capture(&coordinator))
             .unwrap();
@@ -555,7 +555,7 @@ mod tests {
     #[test]
     fn crash_after_ready_to_commit_completes_the_commit() {
         let mut journal = MemoryCoordinatorJournal::new();
-        let mut coordinator = coordinator_ready_to_commit();
+        let coordinator = coordinator_ready_to_commit();
         journal
             .append(&CoordinatorJournalRecord::capture(&coordinator))
             .unwrap();

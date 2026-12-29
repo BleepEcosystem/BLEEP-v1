@@ -514,17 +514,15 @@ impl Proposal {
                 "Proposal {} approved with {:.1}% stake",
                 self.id, tally.approval_percentage
             );
+        } else if !tally.quorum_met {
+            self.state = ProposalState::Expired;
+            info!("Proposal {} expired: quorum not met", self.id);
         } else {
-            if !tally.quorum_met {
-                self.state = ProposalState::Expired;
-                info!("Proposal {} expired: quorum not met", self.id);
-            } else {
-                self.state = ProposalState::Rejected;
-                info!(
-                    "Proposal {} rejected: {:.1}% approval",
-                    self.id, tally.approval_percentage
-                );
-            }
+            self.state = ProposalState::Rejected;
+            info!(
+                "Proposal {} rejected: {:.1}% approval",
+                self.id, tally.approval_percentage
+            );
         }
 
         Ok(())
