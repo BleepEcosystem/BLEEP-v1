@@ -102,6 +102,14 @@ else
 	pass "orphan gate rejects an undeclared module file"
 fi
 
+echo "devnet chaos scenario"
+
+if python3 scripts/tests/test_devnet_chaos.py >/dev/null 2>&1; then
+	pass "chaos scenario accepts a re-syncing restart and rejects stale, forked or stalled networks"
+else
+	fail "chaos scenario self-test"
+fi
+
 if [ "$failures" -ne 0 ]; then
 	printf '\n%d gate self-test(s) failed\n' "$failures" >&2
 	exit 1
