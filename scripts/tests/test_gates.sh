@@ -102,6 +102,23 @@ else
 	pass "orphan gate rejects an undeclared module file"
 fi
 
+echo "devnet localnet dry run"
+
+# `up --dry-run` on a fresh directory still runs the teardown path (`cmd_down`),
+# which is where an unset counter under `set -u` aborted the script before it
+# started anything. The stub binaries are never executed: a dry run starts
+# nothing, and resolve_binaries only checks that they exist.
+dry=$(mktemp -d)
+printf '#!/bin/sh\nexit 0\n' >"$dry/bleep"
+cp "$dry/bleep" "$dry/bleep-validator-keygen"
+chmod +x "$dry/bleep" "$dry/bleep-validator-keygen"
+if scripts/devnet/localnet.sh up --validators 4 --dry-run --binary "$dry/bleep" --base-dir "$dry/net" >"$dry/out.txt" 2>&1; then
+	pass "up --dry-run completes on a fresh directory"
+else
+	fail "up --dry-run aborted: $(tail -n 1 "$dry/out.txt")"
+fi
+rm -rf "$dry"
+
 echo "devnet chaos scenario"
 
 if python3 scripts/tests/test_devnet_chaos.py >/dev/null 2>&1; then

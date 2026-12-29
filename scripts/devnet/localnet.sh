@@ -406,7 +406,7 @@ cmd_up() {
 
 cmd_down() {
   [[ -d "$BASE_DIR" ]] || { log "nothing to stop"; return 0; }
-  local i running stopped=0
+  local i running=0 stopped=0
   for ((i = 1; i <= VALIDATORS; i++)); do
     local pidfile; pidfile=$(node_pidfile "$i")
     if [[ -f "$pidfile" ]] && kill -0 "$(cat "$pidfile" 2>/dev/null || echo 0)" 2>/dev/null; then
