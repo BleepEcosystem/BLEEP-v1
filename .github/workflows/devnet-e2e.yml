@@ -107,18 +107,23 @@ jobs:
         if: always()
         run: scripts/devnet/localnet.sh down --base-dir "$RUNNER_TEMP/localnet" || true
 
+      # Annotations are the only failure output this environment can read back
+      # (job logs and artifacts are not reachable), so every phase's output is
+      # surfaced here rather than left in a file.
       - name: Report failure annotations
         if: failure()
         run: |
-          for file in /tmp/localnet-verify.txt /tmp/localnet-chaos.txt; do
-            [[ -f "$file" ]] || continue
-            grep -E "^FAIL  " "$file" | head -10 | while IFS= read -r line; do
-              echo "::error::$line"
+          annotate() {
+            local title=$1 file=$2
+            [[ -f "$file" ]] || return 0
+            grep -E "^FAIL|^error|error:|Error:|refus|denied|not found" "$file" | head -8 | while IFS= read -r line; do
+              echo "::error title=${title}::${line}"
             done
-          done
-          if [[ -f /tmp/localnet-chaos.txt ]]; then
-            echo "::error title=Chaos output tail::$(tail -n 30 /tmp/localnet-chaos.txt | sed ':a;N;$!ba;s/\n/%0A/g')"
-          fi
+            echo "::error title=${title} tail::$(tail -n 25 "$file" | sed ':a;N;$!ba;s/\n/%0A/g')"
+          }
+          annotate "localnet up" /tmp/localnet-up.txt
+          annotate "localnet verify" /tmp/localnet-verify.txt
+          annotate "localnet chaos" /tmp/localnet-chaos.txt
 
       - name: Upload devnet evidence
         if: always()
