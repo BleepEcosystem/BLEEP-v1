@@ -1,0 +1,133 @@
+name: Devnet E2E
+
+# Multi-validator evidence for the consensus rows of the capability register.
+#
+# The job builds the node from this commit, starts a four-validator loopback
+# network, asserts agreement, kills one validator (leaving exactly the 3/4
+# quorum PBFT needs), asserts the survivors keep finalising, restarts the
+# validator, and asserts it re-syncs onto the survivors' block hash with no
+# prepare-lock conflict or unknown-block vote in its log.
+#
+# Coverage is deliberately narrower than the main CI pipeline: this job is the
+# slowest thing here (release build + a live network), so it runs for pull
+# requests that touch consensus, state, the network or the devnet scripts, for
+# every push to main, and on demand. Documentation-only changes skip it.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "crates/bleep-consensus/**"
+      - "crates/bleep-p2p/**"
+      - "crates/bleep-state/**"
+      - "crates/bleep-core/**"
+      - "src/**"
+      - "scripts/devnet/**"
+      - ".github/workflows/devnet-e2e.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: devnet-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_MIN_STACK: "33554432"
+
+jobs:
+  devnet:
+    name: Four-validator localnet (verify, chaos, report)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libclang-dev clang llvm-dev \
+            librocksdb-dev libsnappy-dev liblz4-dev libzstd-dev \
+            protobuf-compiler libssl-dev pkg-config curl
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # pinned action
+        with:
+          toolchain: 1.98.1
+
+      - name: Cache cargo
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-devnet-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-devnet-
+
+      # The node and its key generator must sit side by side: localnet.sh looks
+      # for `bleep-validator-keygen` next to the binary it is given.
+      - name: Build the node and the key generator
+        run: cargo build --locked --release --bin bleep --bin bleep-validator-keygen
+
+      - name: Start four validators
+        run: |
+          set -o pipefail
+          scripts/devnet/localnet.sh up --validators 4 --binary target/release/bleep \
+            --base-dir "$RUNNER_TEMP/localnet" 2>&1 | tee /tmp/localnet-up.txt
+
+      - name: Verify agreement
+        run: |
+          set -o pipefail
+          scripts/devnet/localnet.sh verify --base-dir "$RUNNER_TEMP/localnet" \
+            2>&1 | tee /tmp/localnet-verify.txt
+
+      - name: Chaos — kill one validator, restart it, require re-sync
+        run: |
+          set -o pipefail
+          scripts/devnet/localnet.sh chaos --base-dir "$RUNNER_TEMP/localnet" \
+            --kill 4 --chaos-timeout 240 2>&1 | tee /tmp/localnet-chaos.txt
+
+      - name: Finality report
+        if: always()
+        run: |
+          scripts/devnet/localnet.sh report --base-dir "$RUNNER_TEMP/localnet" \
+            2>&1 | tee /tmp/localnet-report.txt || true
+
+      - name: Node logs
+        if: always()
+        run: scripts/devnet/localnet.sh logs --base-dir "$RUNNER_TEMP/localnet" || true
+
+      - name: Stop the network
+        if: always()
+        run: scripts/devnet/localnet.sh down --base-dir "$RUNNER_TEMP/localnet" || true
+
+      - name: Report failure annotations
+        if: failure()
+        run: |
+          for file in /tmp/localnet-verify.txt /tmp/localnet-chaos.txt; do
+            [[ -f "$file" ]] || continue
+            grep -E "^FAIL  " "$file" | head -10 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+          done
+          if [[ -f /tmp/localnet-chaos.txt ]]; then
+            echo "::error title=Chaos output tail::$(tail -n 30 /tmp/localnet-chaos.txt | sed ':a;N;$!ba;s/\n/%0A/g')"
+          fi
+
+      - name: Upload devnet evidence
+        if: always()
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4.3.3
+        with:
+          name: devnet-evidence
+          path: |
+            ${{ runner.temp }}/localnet/chaos-report.json
+            ${{ runner.temp }}/localnet/finality-report.json
+            ${{ runner.temp }}/localnet/node-*/bleep.log
+          retention-days: 14
+          if-no-files-found: warn
