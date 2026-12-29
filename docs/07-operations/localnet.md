@@ -152,6 +152,7 @@ Measured on the release build `279577b4` (2026-12-18), three validators, loopbac
 | Observation | Meaning |
 |---|---|
 | Heights advance about one block per second with an extended STARK proof per block (24–27 KB) | The happy path is real: PBFT commit, proposer rotation and proof generation all run |
+| In CI (2-core runner, release build) the same network advanced 0.6–0.7 blocks/s per validator over a 10s window | Proving one block is CPU-bound and the rate tracks the host, so the job asserts agreement and progress, never a block rate |
 | `quorum_needed=3` at N=3 | The network tolerates **zero** faults by construction; run N≥4 for fault tolerance |
 | A validator restart used to halt finality permanently (prepared, never committed) | Fixed on 2026-12-28: a verified certificate supersedes a stale prepare lock, gossip repairs a missing session on demand, and a stale-key decryption failure no longer tears the session down. `chaos` is the regression gate for all three |
 | `/rpc/block/{height}` on builds before the lookup fix returns the height as the hash | `verify` now fails on this signature instead of passing |
@@ -177,7 +178,30 @@ It runs for pull requests that touch `crates/bleep-consensus`, `bleep-p2p`,
 `bleep-state`, `bleep-core`, `src/`, or `scripts/devnet/`, for every push to
 `main`, and on demand. Documentation-only changes skip it. The job uploads
 `chaos-report.json`, `finality-report.json` and the per-node logs as
-`devnet-evidence`, and turns each `FAIL` line into a check annotation.
+`devnet-evidence`, turns each `FAIL` line into a check annotation, and — whether
+it passes or fails — publishes the numbers that matter as two annotations, so a
+run can be cited without downloading anything:
+
+```
+[chaos]    passed=True killed=node-4 resync=7.0s agreement_height=4
+           final_heights={'1': 6, '2': 6, '3': 6, '4': 6}
+           forbidden={'certificate conflicts with the local prepare lock': 0,
+                      'unknown block at height': 0, 'PBFT vote': 1}
+[finality] passed=True sample=10.0s heights_gained={'node-1': 7, ...}
+           blocks_per_sec=[0.7, 0.6, 0.6, 0.6] agreed_height=12 distinct_hashes=1
+```
+
+`PBFT vote` is counted, not forbidden: it appears in ordinary commit lines. The
+two signatures above are the ones that mean a restart went wrong.
+
+First fully green run: `Devnet E2E` 52567622074 (2026-12-29, head `4da6d830`),
+7m21s end to end — `up` → `verify` → `chaos --kill 4` → `report` → `down`.
+
+`verify` waits before it asserts: it polls every 2 seconds for up to `--wait`
+seconds (default 120) until every node is past `--min-height` and sees N-1
+peers. A node answers `/rpc/health` before its mesh forms or its first block
+commits, so a snapshot taken the instant `up` returns measures the boot, not the
+network — the first CI attempt failed exactly that way.
 
 ## Limitations
 

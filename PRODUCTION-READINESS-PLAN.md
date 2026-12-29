@@ -156,25 +156,30 @@ must be re-run against a build containing it before the finding is closed.
 
 Each tranche is independently mergeable, CI-proven, and leaves the tree green.
 
-### Tranche 0 — Multi-validator evidence (this commit)
+### Tranche 0 — Multi-validator evidence (**done**)
 
 | Deliverable | Status |
 |---|---|
 | `scripts/devnet/localnet.sh`: `up`/`down`/`status`/`verify`/`logs`/`reset`/`env` for an N-validator loopback network with per-validator PQ keys, pinned registry, shared JWT secret, derived genesis prefund | **Done** |
 | `scripts/devnet/verify_localnet.py`: liveness, peer mesh, block production, cross-node block-hash agreement | **Done** |
 | Runbook `docs/07-operations/localnet.md` | **Done** |
-| Exercised in this environment against a mock node harness: `up` (3 nodes), `status`, agreement pass, disagreement **fail**, stopped-network **fail**, `down`, `reset` | **Done** (mocks, not a real build — see §6) |
+| Exercised against a mock node harness: `up` (3 nodes), `status`, agreement pass, disagreement **fail**, stopped-network **fail**, `down`, `reset`; and, since 2026-12-29, against the compiled release node by the `Devnet E2E` workflow | **Done** (mocks for the failure paths, a real build for the happy path) |
+| `scripts/devnet/chaos_localnet.py` (`localnet.sh chaos`) and `scripts/devnet/finality_report.py` (`localnet.sh report`), with `scripts/tests/test_devnet_chaos.py` pinning the scenario's accept/reject logic | **Done** |
 
 **Acceptance for closing tranche 0:** one CI job runs `localnet.sh up --validators 4 && verify && down` against the release binary built in that job.
 
-### Tranche 1 — Consensus evidence and partition behaviour
+**Closed 2026-12-29.** `.github/workflows/devnet-e2e.yml` does exactly that (plus `chaos` and `report`), and run [52567622074](https://github.com/darulfikr62-droid/BLEEP-v1/actions/runs/52567622074) — head `4da6d830`, four validators, release build, 7m21s — is green end to end. The mock-harness caveat below no longer applies: the job runs the compiled node.
 
-- Wire `localnet.sh verify` into CI as a required check (4 validators).
-- Add `localnet.sh chaos`: kill one validator, assert the remaining 2/3 continue to finalise; restart it, assert it re-syncs to the same tip hash.
-- Re-enable the orphaned `crates/bleep-consensus/src/integration_tests.rs` (currently marked "does not compile today") or delete it and replace it with scenarios that do.
-- Publish a finality report artefact per run: heights, view-change counts, agreement hashes, restart recovery time.
+### Tranche 1 — Consensus evidence and partition behaviour (**done, one item pending repo settings**)
 
-**Definition of done:** partition and restart scenarios pass deterministically in CI; the register's consensus row can cite a run ID.
+- **Done** — `localnet.sh verify` runs in CI with four validators (`.github/workflows/devnet-e2e.yml`). Marking the job a *required* check is a branch-protection setting, not a code change; until someone sets it, the job is a required *signal* only by convention.
+- **Done** — `localnet.sh chaos --kill N`: kill one validator, require the survivors to add ≥ 2 heights, restart it, require the same block hash at the same height, require zero `certificate conflicts with the local prepare lock` and zero `unknown block at height` after the restart, then require heights to advance again. Its accept/reject logic is pinned by `scripts/tests/test_devnet_chaos.py` (healthy → 0, stalled/forked/stale-log → 1), which runs in the gate self-tests.
+- **Done** — `crates/bleep-consensus/src/integration_tests.rs` is wired (`mod integration_tests;`), 17 tests, and runs under `cargo test -p bleep-consensus`; its stale "does not compile" header is gone.
+- **Done** — `localnet.sh report` writes `finality-report.json` per run: heights gained, blocks/sec, peer mesh, commits and view changes, prepare-lock conflicts, unknown-block votes, agreement hashes. `chaos` writes `chaos-report.json` with per-phase timings and the restart recovery time. Both are uploaded and summarised as annotations.
+
+**Definition of done:** partition and restart scenarios pass deterministically in CI; the register's consensus row can cite a run ID. **Closed 2026-12-29** — run [52567622074](https://github.com/darulfikr62-droid/BLEEP-v1/actions/runs/52567622074): chaos passed (node-4 killed, survivors progressed, restart re-synced in 7.0s to the survivors' hash, forbidden signatures zero, all four at height 6), report passed (1 distinct hash at height 12).
+
+**Still open in this area** (deliberately not claimed): multi-hour soak, multi-host timing, a two-simultaneous-failure negative test, view change beyond one round on a real network, and rotation of the validator set under load.
 
 ### Tranche 2 — State and sharding
 
@@ -250,7 +255,7 @@ Each tranche is independently mergeable, CI-proven, and leaves the tree green.
 | Item | Why | Substitute |
 |---|---|---|
 | Independent third-party audit | Requires an external firm | Documented scope, threat model, and a review-ready evidence pack |
-| Multi-host network evidence | Single sandbox, no orchestration budget | `localnet.sh` + CI job (tranche 0/1) that anyone can reproduce on real hosts |
+| Multi-host network evidence | Single sandbox, no orchestration budget | `localnet.sh` + the `Devnet E2E` CI job — loopback, but a real four-process network anyone can reproduce; cross-host timing is still unmeasured |
 | Live foreign-chain integration | No egress to those chains | Static verifier vectors + fail-closed defaults |
 | Hardware HSM validation | No device | Backend trait + software implementation, HSM-ready |
 | Long-running soak (hours) | Session limits | Seeded, deterministic scenario matrices; CI nightly job |
@@ -260,6 +265,6 @@ Each tranche is independently mergeable, CI-proven, and leaves the tree green.
 
 ## 7. Sequencing recommendation
 
-Tranche 0 (done) → 1 (evidence, cheapest credibility) → 2 (state correctness) → 3 (interop breadth) → 4 (custody) → 6 (process, parallel throughout) → 5 (ZK, research-heavy) → 7 (testnet, after 1–4 are green).
+Tranche 0 (done) → 1 (done 2026-12-29) → 2 (state correctness) → 3 (interop breadth) → 4 (custody) → 6 (process, parallel throughout) → 5 (ZK, research-heavy) → 7 (testnet, after 1–4 are green).
 
 The register's "partially implemented" list collapses fastest under tranches 0–2: those are evidence and correctness, and they cost weeks, not quarters.
