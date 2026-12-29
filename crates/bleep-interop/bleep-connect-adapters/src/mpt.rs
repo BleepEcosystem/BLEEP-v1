@@ -245,14 +245,9 @@ mod tests {
 
     #[test]
     fn generated_vectors_verify() {
-        if VECTOR_ROOT.is_empty() {
-            // Vectors are injected by the authoring-time generator; the
-            // Python cross-check (tools/mpt_vectors.py) asserts the same
-            // literals independently. Never silently pass in production
-            // builds: this branch is only reachable when the constants
-            // above were not populated.
-            return;
-        }
+        // The vectors below are literals produced by tools/mpt_vectors.py and
+        // cross-checked independently by that Python script, so the test always
+        // runs: the earlier `is_empty()` guard was dead code once they landed.
         let root = root_from(VECTOR_ROOT);
         let proof0: Vec<Vec<u8>> = VECTOR_PROOF_KEY0.iter().map(|s| unhex(s)).collect();
         let proof1: Vec<Vec<u8>> = VECTOR_PROOF_KEY1.iter().map(|s| unhex(s)).collect();

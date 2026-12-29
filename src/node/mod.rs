@@ -3030,6 +3030,13 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
     let coordinators = Arc::new(Mutex::new(CoordinatorManager::new()));
     {
         let mut coordinator_guard = coordinators.lock();
+        if let Err(error) =
+            coordinator_guard.set_journal_dir(Path::new(&state_dir).join("2pc-journals"))
+        {
+            warn!(
+                "2PC journal directory unavailable ({error}); coordinator decisions will not be durable"
+            );
+        }
         for shard_number in 0u64..10 {
             if let Err(error) = coordinator_guard
                 .set_shard_validator_keys(ShardId(shard_number), vec![sphincs_pk.clone()])

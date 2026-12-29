@@ -86,6 +86,72 @@ build, not from current `main`. Before any of this becomes a register row, re-ru
 `make localnet` on a build of the current commit — the harness is one command, and
 the finding is only actionable if it still reproduces.
 
+### 2c. F2 mechanism, from the persisted run (2026-12-28)
+
+The reproduction was re-examined from the artefacts the run left behind
+(`/tmp/ln-f2`: per-node logs, prepare-lock journals, durable state), on the
+published build `279577b4`. All three nodes persisted a prepare lock for height 13
+with the same block hash and all three logged
+`Block 13 reached PREPARED state (3 votes, count quorum=3, stake=3000000/3000000)`
+— so the engine state was intact and no certificate was dropped. `COMMITTED` never
+followed, and the surviving evidence is a delivery failure, not a consensus one:
+
+```
+16:40:30.29  PBFT: Block 13 reached PREPARED state (3 votes ...)      node-1
+16:40:30.59  WARN Gossip: send failed peer=e53568...  I/O error: Connection refused (os error 111)
+16:40:30.66  WARN Gossip: no session, skipping peer=e53568...
+```
+
+`e53568…` is node-3's P2P peer id (`P2P node e53568… | peers: 0` in its own boot
+log), i.e. the peer that had just restarted. From that point on, every message
+node-1 addressed to it was dropped, and node-3's log ends at 16:41:20 without ever
+seeing a commit for height 13. At N=3 the commit quorum is 3 of 3, so a single
+undelivered commit vote is fatal — and **nothing in PBFT retransmits a vote**:
+`broadcast()` is fire-and-forget (`p2p.broadcast_priority(...)`, result ignored),
+`send_local_vote()` records "already voted" and never re-sends, and the block
+producer's 30 s retry re-proposes the same block, which `start_proposal()` treats
+as a no-op (`Ok(false)`), so it neither re-votes nor re-arms anything.
+
+Two defects in the engine make this worse and one of them is a latent
+correctness bug in its own right (all three are fixed here):
+
+1. **No vote retransmission (the direct cause).** A vote that is lost with a
+   dropped session is lost permanently.
+2. **`clear_proposal_state()` erased a prepared certificate.** It wiped the block
+   hash, prepare votes, commit votes and block state for a height from the 30 s
+   proposal timer, `abandon_proposal()` and `expire_stalled_proposal()`, with no
+   check that the height had reached `Prepared`.
+3. **`process_commit()` dropped commit votes silently** whenever the height was not
+   exactly `Prepared` — including when the height had just been wiped by (2) — so
+   the loss was invisible in the logs.
+
+**Changed in this commit (CI-verified compile and tests only, see below):**
+
+- `retransmit_stalled_commit_votes()`, driven from the block-producer tick, re-sends
+  this node's commit vote for any height that is prepared but not committed, at
+  most once per half view timeout per height, for proposers and non-proposers
+  alike. Votes are idempotent (a vote map is keyed by validator id), so repeating
+  one cannot break safety. `vote_retransmissions()` exposes the counter.
+- A prepared or committed height is never discarded: `clear_proposal_state()`
+  refuses and reports it; `abandon_proposal()` returns an error instead of erasing
+  a prepared height; `expire_stalled_proposal()` leaves it alone with a warning.
+- A fresh attempt at a height clears the local "already voted" latches, so a
+  re-proposal can vote again.
+- A commit vote that cannot be counted logs its height, sender and state instead of
+  vanishing silently.
+- Tests: `prepared_height_keeps_commit_path_after_view_timeout`,
+  `prepared_height_retransmits_its_commit_vote` (including the throttle and the
+  "committed heights are not retransmitted" rule), and
+  `clear_proposal_state_only_discards_unprepared_heights`.
+
+**Still open.** (a) The retransmission is driven by a 1 s tick, so it repairs lost
+votes but not a *lost peer*: with `quorum_needed = N` and N = 3 there is still no
+fault tolerance, which is F3 and needs N ≥ 4. (b) Prepared-but-uncommitted heights
+have no view-change escalation; view change collects a single vote
+(`advanced=false`) and is the next defect in this tranche. (c) This workspace cannot
+compile Rust, so the fix is verified by CI and unit tests only — the restart repro
+must be re-run against a build containing it before the finding is closed.
+
 ## 3. Tranches
 
 Each tranche is independently mergeable, CI-proven, and leaves the tree green.

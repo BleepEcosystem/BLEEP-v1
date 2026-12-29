@@ -7,13 +7,13 @@
 //! - Anti-flood: per-peer message-rate tracking via PeerScoring.
 //! - All outbound messages are sealed via MessageProtocol (AES-GCM + SPHINCS+).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use lru::LruCache;
 use parking_lot::Mutex;
-use tokio::time::interval;
+use tokio::time::{interval, timeout};
 use tracing::{debug, info, warn};
 
 use crate::message_protocol::MessageProtocol;
@@ -78,7 +78,18 @@ pub struct GossipProtocol {
     /// Regular messages wait behind consensus/control traffic.
     pub(crate) pending: Arc<Mutex<VecDeque<PendingMessage>>>,
     priority_pending: Arc<Mutex<VecDeque<PendingMessage>>>,
+    /// Last on-demand session repair attempt per peer, so a missing session is
+    /// repaired at most once per `SESSION_REPAIR_COOLDOWN` instead of on every
+    /// message.
+    session_repair: Arc<Mutex<HashMap<NodeId, Instant>>>,
 }
+
+/// How long to wait before re-attempting a session repair for the same peer.
+const SESSION_REPAIR_COOLDOWN: Duration = Duration::from_secs(5);
+/// Cap on a single repair attempt. A reachable local peer completes the
+/// handshake in about a millisecond; an unreachable one must not stall the
+/// broadcast path (or a benchmark) for the full connect timeout.
+const SESSION_REPAIR_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl GossipProtocol {
     pub fn new(
@@ -94,6 +105,7 @@ impl GossipProtocol {
             ))),
             pending: Arc::new(Mutex::new(VecDeque::new())),
             priority_pending: Arc::new(Mutex::new(VecDeque::new())),
+            session_repair: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -151,6 +163,22 @@ impl GossipProtocol {
         }
         *priority_streak = 0;
         None
+    }
+
+    /// Claim the right to attempt a session repair for `peer`.
+    ///
+    /// Returns `false` while the cooldown for that peer is still running, which
+    /// keeps a dead peer from triggering a handshake storm.
+    fn take_session_repair_slot(&self, peer: &NodeId) -> bool {
+        let now = Instant::now();
+        let mut attempts = self.session_repair.lock();
+        match attempts.get(peer) {
+            Some(previous) if now.duration_since(*previous) < SESSION_REPAIR_COOLDOWN => false,
+            _ => {
+                attempts.insert(peer.clone(), now);
+                true
+            }
+        }
     }
 
     /// Propagate a message immediately (synchronous eager-push path).
@@ -226,9 +254,52 @@ impl GossipProtocol {
             let payload = payload.to_vec();
             let message_protocol = Arc::clone(&self.message_protocol);
             let peer_manager = Arc::clone(&self.peer_manager);
+            let repair_allowed = self.take_session_repair_slot(&peer_id);
             async move {
                 if !message_protocol.has_session(&peer_id) {
-                    warn!(peer = %peer_id, "Gossip: no session, skipping");
+                    // A missing session used to drop the message silently, which
+                    // turned a transient handshake race into a permanent
+                    // consensus stall: peers were admitted to the peer manager
+                    // before their ML-KEM session was installed, and every
+                    // proposal or vote for them was discarded. Repair the
+                    // session instead (rate-limited per peer), then send.
+                    let Some(addr) = peer_manager.get_peer_addr(&peer_id) else {
+                        warn!(peer = %peer_id, "Gossip: no session and no known address; dropping");
+                        return false;
+                    };
+                    if !repair_allowed {
+                        warn!(peer = %peer_id, "Gossip: no session, repair cooling down; dropping");
+                        return false;
+                    }
+                    // Repair in the background and drop this message: the
+                    // handshake costs milliseconds to seconds (SPHINCS+ proofs)
+                    // and must not stall the broadcast path. Consensus messages
+                    // are retransmitted, so the next attempt finds the session.
+                    let repair_peer = peer_id.clone();
+                    let repair_protocol = Arc::clone(&message_protocol);
+                    tokio::spawn(async move {
+                        match timeout(
+                            SESSION_REPAIR_TIMEOUT,
+                            repair_protocol.establish_outbound(addr),
+                        )
+                        .await
+                        {
+                            Ok(Ok(repaired)) => {
+                                info!(peer = %repaired, addr = %addr, "Gossip: session repaired");
+                            }
+                            Ok(Err(error)) => {
+                                warn!(peer = %repair_peer, addr = %addr, %error, "Gossip: session repair failed");
+                            }
+                            Err(_) => {
+                                warn!(
+                                    peer = %repair_peer,
+                                    addr = %addr,
+                                    timeout_ms = SESSION_REPAIR_TIMEOUT.as_millis() as u64,
+                                    "Gossip: session repair timed out"
+                                );
+                            }
+                        }
+                    });
                     return false;
                 }
                 let Some(addr) = peer_manager.get_peer_addr(&peer_id) else {
@@ -326,7 +397,35 @@ mod tests {
     }
 
     #[test]
-    fn test_different_messages_both_queued() {
+    fn session_repair_is_attempted_once_per_cooldown_per_peer() {
+        let gossip = make_gossip();
+        let peer = NodeId::random();
+
+        assert!(
+            gossip.take_session_repair_slot(&peer),
+            "the first missing-session observation may repair"
+        );
+        assert!(
+            !gossip.take_session_repair_slot(&peer),
+            "a second repair inside the cooldown must be suppressed"
+        );
+
+        // A different peer keeps its own budget.
+        assert!(gossip.take_session_repair_slot(&NodeId::random()));
+
+        // Once the cooldown has elapsed the peer may be repaired again.
+        {
+            let mut attempts = gossip.session_repair.lock();
+            attempts.insert(
+                peer.clone(),
+                Instant::now() - SESSION_REPAIR_COOLDOWN - Duration::from_millis(1),
+            );
+        }
+        assert!(gossip.take_session_repair_slot(&peer));
+    }
+
+    #[test]
+    fn different_messages_both_queued() {
         let g = make_gossip();
         g.enqueue(make_msg(), None);
         g.enqueue(make_msg(), None);

@@ -25,7 +25,11 @@
 //!   epoch (validator-set transition binding), and the block hash must
 //!   recompute from the header fields (mirroring
 //!   `BlockHeader::canonical_hash` in `bleep-core`).
-//! * **Non-EVM chains without an implemented verifier** fail closed via
+//! * **Bitcoin** — proof-of-work SPV: header proof-of-work, `prev_block`
+//!   linkage, Merkle-branch inclusion and confirmation depth, all anchored at an
+//!   operator-supplied checkpoint (see [`crate::bitcoin`]). This is the second
+//!   chain family with real verification; the rest fail closed.
+//! * **Chains without an implemented verifier** fail closed via
 //!   [`FailClosedVerifier`]: they return an explicit error, never `Ok`.
 
 use serde::{Deserialize, Serialize};
@@ -858,6 +862,7 @@ pub fn verify_bleep_tx_inclusion(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChainHeader {
     Evm(Box<EvmBlockHeader>),
+    Bitcoin(Box<crate::bitcoin::BitcoinHeader>),
     Bleep(Box<BleepBlockClaim>),
 }
 
@@ -870,6 +875,16 @@ pub enum TxInclusionProof {
         tx_index: u64,
         tx_rlp: Vec<u8>,
         proof_nodes: Vec<Vec<u8>>,
+    },
+    /// Bitcoin: `SHA256d` Merkle branch against the header `merkle_root`.
+    Bitcoin {
+        header: crate::bitcoin::BitcoinHeader,
+        /// Transaction id in internal byte order.
+        txid: [u8; 32],
+        /// Position of `txid` in the block.
+        tx_index: u32,
+        /// Sibling hashes from the leaf upwards.
+        branch: Vec<[u8; 32]>,
     },
     /// BLEEP: Merkle path against the header `merkle_root`.
     Bleep {
@@ -933,6 +948,11 @@ impl SourceChainVerifier for EvmSourceVerifier {
         for h in headers {
             match h {
                 ChainHeader::Evm(header) => evm_headers.push(header.as_ref().clone()),
+                ChainHeader::Bitcoin(_) => {
+                    return Err(VerificationError::Malformed(
+                        "Bitcoin header passed to EVM verifier".into(),
+                    ))
+                }
                 ChainHeader::Bleep(_) => {
                     return Err(VerificationError::Malformed(
                         "BLEEP header passed to EVM verifier".into(),
@@ -951,6 +971,9 @@ impl SourceChainVerifier for EvmSourceVerifier {
                 tx_rlp,
                 proof_nodes,
             } => verify_tx_inclusion(header, *tx_index, tx_rlp, proof_nodes),
+            TxInclusionProof::Bitcoin { .. } => Err(VerificationError::Malformed(
+                "Bitcoin inclusion proof passed to EVM verifier".into(),
+            )),
             TxInclusionProof::Bleep { .. } => Err(VerificationError::Malformed(
                 "BLEEP inclusion proof passed to EVM verifier".into(),
             )),
@@ -1000,6 +1023,11 @@ impl SourceChainVerifier for BleepSourceVerifier {
                 ChainHeader::Evm(_) => {
                     return Err(VerificationError::Malformed(
                         "EVM header passed to BLEEP verifier".into(),
+                    ))
+                }
+                ChainHeader::Bitcoin(_) => {
+                    return Err(VerificationError::Malformed(
+                        "Bitcoin header passed to BLEEP verifier".into(),
                     ))
                 }
             };
@@ -1062,6 +1090,9 @@ impl SourceChainVerifier for BleepSourceVerifier {
             }
             TxInclusionProof::Evm { .. } => Err(VerificationError::Malformed(
                 "EVM inclusion proof passed to BLEEP verifier".into(),
+            )),
+            TxInclusionProof::Bitcoin { .. } => Err(VerificationError::Malformed(
+                "Bitcoin inclusion proof passed to BLEEP verifier".into(),
             )),
         }
     }

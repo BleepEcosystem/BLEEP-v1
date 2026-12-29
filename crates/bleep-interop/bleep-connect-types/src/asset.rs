@@ -1,7 +1,7 @@
 //! Canonical asset identities, decimal conversion and fee schedule (§7, §11).
 //!
 //! Every asset that can cross chains has ONE canonical identity in the
-//! protocol. A represention on each chain (native coin, ERC-20 contract,
+//! protocol. A representation on each chain (native coin, ERC-20 contract,
 //! wrapped token, …) is registered against that identity together with its
 //! decimals and its backing model. Amount conversion between decimals is
 //! always checked: silent truncation or overflow is a correctness bug that

@@ -18,6 +18,13 @@ const SHARD_SNAPSHOT_MAGIC: [u8; 8] = *b"BLEEPSH1";
 /// (matching `StateManager`). Version-1 payloads are rejected with an explicit
 /// message instead of decoding into a wrong-width balance table.
 const SHARD_SNAPSHOT_VERSION: u8 = 2;
+/// First snapshot generation: identical envelope, but `BlockchainState` carried
+/// `u64` balances. It cannot be decoded by this build (the balance field widened
+/// to `u128`, which changes the binary layout), so it is refused explicitly.
+const SHARD_SNAPSHOT_VERSION_V1: u8 = 1;
+/// Bytes of `PersistedShard` that precede the version-dependent payload:
+/// the 8-byte magic and the 1-byte version.
+const SHARD_SNAPSHOT_HEADER_LEN: usize = 9;
 
 #[derive(Debug)]
 pub enum BLEEPError {
@@ -152,6 +159,27 @@ impl BLEEPShardingModule {
                 )))
             }
         };
+        // Refuse a previous-generation snapshot with a diagnosis instead of a
+        // generic "invalid persisted snapshot": the envelope is byte-identical
+        // apart from the version, so the only difference an operator can act on
+        // is that the file predates the `u128` balance widening.
+        if bytes.len() >= SHARD_SNAPSHOT_HEADER_LEN && bytes[..8] == SHARD_SNAPSHOT_MAGIC {
+            match bytes[8] {
+                SHARD_SNAPSHOT_VERSION => {}
+                SHARD_SNAPSHOT_VERSION_V1 => {
+                    return Err(BLEEPError::Other(format!(
+                        "shard {shard_id} snapshot uses format v1 (u64 balances); this build                          reads v{SHARD_SNAPSHOT_VERSION} (u128 balances) and does not migrate v1.                          Archive {} and resync the shard from genesis",
+                        path.display()
+                    )))
+                }
+                other => {
+                    return Err(BLEEPError::Other(format!(
+                        "shard {shard_id} snapshot has unsupported format version {other}                          (this build reads v{SHARD_SNAPSHOT_VERSION}); archive {} and resync the shard",
+                        path.display()
+                    )))
+                }
+            }
+        }
         if let Ok((snapshot, consumed)) = bincode::serde::decode_from_slice::<PersistedShard, _>(
             &bytes,
             bincode::config::standard(),
@@ -719,6 +747,72 @@ mod tests {
             "bleep-shard-manager-{}-{unique}",
             std::process::id()
         ))
+    }
+
+    /// Build a minimal, well-formed snapshot envelope for `shard_id` with an
+    /// arbitrary version byte, so the recovery path can be driven without a
+    /// writer that no longer exists.
+    fn snapshot_bytes_with_version(shard_id: u64, version: u8) -> Vec<u8> {
+        let state = BlockchainState::new(shard_id);
+        let snapshot = PersistedShard {
+            magic: SHARD_SNAPSHOT_MAGIC,
+            version,
+            shard_id,
+            state,
+            transactions: Vec::new(),
+            committed_transaction_ids: Vec::new(),
+        };
+        bincode::serde::encode_to_vec(&snapshot, bincode::config::standard()).unwrap()
+    }
+
+    #[test]
+    fn v1_snapshot_is_refused_with_a_migration_diagnosis() {
+        let directory = persistence_dir();
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut module = BLEEPShardingModule::new_with_persistence_dir(
+            2,
+            directory.clone(),
+            Arc::new(P2PNode::new("test-node".into())),
+        )
+        .unwrap();
+
+        let path = directory.join("shard-0.bin");
+        let v1 = snapshot_bytes_with_version(0, SHARD_SNAPSHOT_VERSION_V1);
+        std::fs::write(&path, &v1).unwrap();
+
+        let error = module
+            .recover_shard_state(0)
+            .expect_err("v1 snapshots must not be silently accepted");
+        let message = format!("{error:?}");
+        assert!(
+            message.contains("format v1") && message.contains("resync the shard"),
+            "diagnosis must name the format and the remedy, got: {message}"
+        );
+        // The file is left untouched so an operator can archive it.
+        assert_eq!(std::fs::read(&path).unwrap(), v1);
+    }
+
+    #[test]
+    fn unknown_snapshot_version_is_refused_without_decoding() {
+        let directory = persistence_dir();
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut module = BLEEPShardingModule::new_with_persistence_dir(
+            2,
+            directory.clone(),
+            Arc::new(P2PNode::new("test-node".into())),
+        )
+        .unwrap();
+
+        std::fs::write(
+            directory.join("shard-0.bin"),
+            snapshot_bytes_with_version(0, 7),
+        )
+        .unwrap();
+        let error = module.recover_shard_state(0).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("unsupported format version 7"),
+            "unexpected error: {error:?}"
+        );
     }
 
     #[test]

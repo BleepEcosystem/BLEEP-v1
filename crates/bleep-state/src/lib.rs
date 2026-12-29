@@ -28,6 +28,7 @@ pub mod snapshot_engine;
 pub mod state_manager;
 pub mod state_merkle;
 pub mod state_storage;
+pub mod two_phase_journal;
 
 // PHASE 4: SHARD SELF-HEALING & ROLLBACK
 pub mod phase4_recovery_orchestrator;

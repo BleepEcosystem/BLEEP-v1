@@ -1,3 +1,4 @@
+pub mod keystore;
 pub mod wallet;
 pub mod wallet_core;
 
