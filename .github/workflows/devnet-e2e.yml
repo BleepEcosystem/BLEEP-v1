@@ -124,6 +124,11 @@ jobs:
           annotate "localnet up" /tmp/localnet-up.txt
           annotate "localnet verify" /tmp/localnet-verify.txt
           annotate "localnet chaos" /tmp/localnet-chaos.txt
+          # GitHub caps error annotations per step, so two lines per node.
+          for log in "$RUNNER_TEMP"/localnet/node-*/bleep.log; do
+            [[ -f "$log" ]] || continue
+            echo "::error title=$(basename "$(dirname "$log")") log::$(grep -iE 'error|warn|refus|denied|panic' "$log" | tail -n 2 | sed ':a;N;$!ba;s/\n/%0A/g')"
+          done
 
       - name: Upload devnet evidence
         if: always()

@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -29,6 +30,33 @@ def fetch(url: str) -> dict:
 
 def rpc(port: int, path: str) -> dict:
     return fetch(f"http://127.0.0.1:{port}/{path.lstrip('/')}")
+
+
+def wait_until_ready(args: argparse.Namespace) -> dict[int, dict]:
+    """Poll until every node produces blocks and sees the rest of the mesh.
+
+    A snapshot taken the instant `up` returns is not evidence: the RPC answers
+    before the P2P mesh forms and the first block is committed, so on a slow or
+    freshly-booted host every count is still zero. Poll first, then assert, so a
+    failure means the network stayed broken rather than that it needed a second.
+    """
+    deadline = time.monotonic() + max(args.wait, 0.0)
+    health: dict[int, dict] = {}
+    while True:
+        health = {}
+        for index in range(1, args.validators + 1):
+            try:
+                health[index] = rpc(args.rpc_base + index - 1, "rpc/health")
+            except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+                continue
+        ready = len(health) == args.validators and all(
+            int(state.get("height", 0)) >= max(args.min_height, 1)
+            and int(state.get("peers", 0)) >= args.validators - 1
+            for state in health.values()
+        )
+        if ready or time.monotonic() >= deadline:
+            return health
+        time.sleep(2.0)
 
 
 def main(argv: list[str]) -> int:
@@ -47,20 +75,21 @@ def main(argv: list[str]) -> int:
         action="store_true",
         help="warn instead of failing when a node has fewer than N-1 peers",
     )
+    parser.add_argument(
+        "--wait",
+        type=float,
+        default=120.0,
+        help="seconds to wait for block production and the peer mesh before asserting (default 120)",
+    )
     args = parser.parse_args(argv)
 
+    health = wait_until_ready(args)
     failures: list[str] = []
     warnings: list[str] = []
-    health: dict[int, dict] = {}
-
-    for index in range(1, args.validators + 1):
-        port = args.rpc_base + index - 1
-        try:
-            health[index] = rpc(port, "rpc/health")
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as error:
-            failures.append(f"node-{index} (rpc {port}) is unreachable: {error}")
-
-    if failures:
+    missing = [index for index in range(1, args.validators + 1) if index not in health]
+    if missing:
+        for index in missing:
+            failures.append(f"node-{index} (rpc {args.rpc_base + index - 1}) is unreachable")
         for failure in failures:
             print(f"FAIL  {failure}", file=sys.stderr)
         return 1
