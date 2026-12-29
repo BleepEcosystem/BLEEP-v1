@@ -1,7 +1,12 @@
-//! DEFERRED TO PR-5 — Cleanup PR-2 (orphan reconciliation).
-//! This file contains test code that is not wired into any module tree.
-//! PR-5 (test restoration) decides integration; it does not compile today.
-//! Full table: ORPHAN_DISPOSITIONS.md.
+//! Phase-1 consensus integration tests: epoch transitions, partial validator
+//! failure, conflicting AI advisories, Byzantine validators, emergency PoW
+//! activation and exit, mode-mismatch rejection, and fork safety.
+//!
+//! Wired into the crate as `#[cfg(test)] mod integration_tests;` in `lib.rs`,
+//! so these run under `cargo test -p bleep-consensus`. The header here used to
+//! claim the file was deferred and did not compile, which contradicted
+//! `lib.rs`; that stale note is what finding A1 of
+//! PRODUCTION-READINESS-PLAN.md tracked.
 
 // PHASE 1: COMPREHENSIVE INTEGRATION TESTS
 // Real-world consensus scenarios and safety verification

@@ -603,6 +603,17 @@ impl BlockProducer {
         // Wall-clock start — used for live benchmark instrumentation
         let block_start = Instant::now();
 
+        // ── 0: Keep uncommitted prepared heights alive ─────────────────────────
+        // Vote delivery is best-effort gossip with no retransmission: when a peer
+        // restarts, the session to it is dropped and a commit vote sent at that
+        // moment is lost forever, which freezes every later height once the node
+        // has left the round (the reproduced F2 stall). Re-sending our own votes is
+        // idempotent, and the throttling lives in the finality layer, so this tick
+        // is a safe place to drive it for proposers and non-proposers alike.
+        if let Some(finality) = self.pbft_finality.as_ref() {
+            finality.retransmit_stalled_commit_votes();
+        }
+
         // ── 1: Drain transaction pool ─────────────────────────────────────────
         let mut pending = self
             .tx_pool

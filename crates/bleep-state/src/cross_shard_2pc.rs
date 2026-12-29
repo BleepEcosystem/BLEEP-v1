@@ -14,11 +14,15 @@ use crate::cross_shard_transaction::{
     CrossShardTransactionStatus, PrepareVote, TransactionId,
 };
 use crate::shard_registry::ShardId;
+use crate::two_phase_journal::{
+    CoordinatorJournal, CoordinatorJournalRecord, FileCoordinatorJournal,
+};
 use log::{info, warn};
 use pqcrypto_sphincsplus::sphincsshake256fsimple;
 use pqcrypto_traits::sign::PublicKey as _;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 /// Two-Phase Commit coordinator
 ///
@@ -41,6 +45,13 @@ pub struct TwoPhaseCommitCoordinator {
 
     /// Timeout height (must commit/abort by this height)
     pub timeout_height: u64,
+
+    /// Write-ahead journal for coordinator decisions.
+    ///
+    /// When set, every phase transition is appended (and fsynced) *before* the
+    /// coordinator acts on it, so a crash cannot leave a shard committed while
+    /// the coordinator forgets it decided to commit.
+    journal: Option<Box<dyn CoordinatorJournal>>,
 }
 
 /// 2PC phase enumeration
@@ -75,7 +86,31 @@ impl TwoPhaseCommitCoordinator {
             phase: CommitPhase::PreparingPhase,
             start_height,
             timeout_height,
+            journal: None,
         }
+    }
+
+    /// Attach a durable journal; every later decision is written ahead of the act.
+    pub fn with_journal(mut self, journal: Box<dyn CoordinatorJournal>) -> Self {
+        self.journal = Some(journal);
+        self
+    }
+
+    /// Whether this coordinator persists its decisions.
+    pub fn has_journal(&self) -> bool {
+        self.journal.is_some()
+    }
+
+    /// Append the current state. A journal failure is returned to the caller so
+    /// the transition can be refused instead of performed unsafely.
+    fn persist_state(&mut self) -> Result<(), String> {
+        let record = CoordinatorJournalRecord::capture(self);
+        if let Some(journal) = self.journal.as_mut() {
+            journal
+                .append(&record)
+                .map_err(|e| format!("Coordinator journal append failed: {e}"))?;
+        }
+        Ok(())
     }
 
     /// Process a prepare vote with the registered shard validator public keys.
@@ -145,6 +180,8 @@ impl TwoPhaseCommitCoordinator {
         if self.lifecycle.any_shard_rejected() {
             // Any rejection means abort
             self.phase = CommitPhase::Aborting;
+            self.persist_state()
+                .map_err(|e| format!("Cannot record the abort decision: {e}"))?;
             return Ok(CommitDecision::AbortTransaction(
                 "At least one shard rejected prepare".to_string(),
             ));
@@ -152,6 +189,8 @@ impl TwoPhaseCommitCoordinator {
 
         // All shards prepared successfully
         self.phase = CommitPhase::ReadyToCommit;
+        self.persist_state()
+            .map_err(|e| format!("Cannot record ReadyToCommit: {e}"))?;
         info!(
             "Transaction {} can be committed",
             self.transaction.id.as_hex()
@@ -167,7 +206,18 @@ impl TwoPhaseCommitCoordinator {
             return Err(format!("Cannot commit in phase {:?}", self.phase));
         }
 
+        // Write-ahead: the decision to commit must be durable before any shard is
+        // told to commit. If the append fails, stay in ReadyToCommit.
         self.phase = CommitPhase::CommittingPhase;
+        if let Err(error) = self.persist_state() {
+            self.phase = CommitPhase::ReadyToCommit;
+            warn!(
+                "Refusing to commit transaction {}: {}",
+                self.transaction.id.as_hex(),
+                error
+            );
+            return Err(error);
+        }
         info!(
             "Executing commit for transaction {}",
             self.transaction.id.as_hex()
@@ -211,6 +261,8 @@ impl TwoPhaseCommitCoordinator {
         self.lifecycle.receipts = receipts;
         self.lifecycle.status = CrossShardTransactionStatus::Committed;
         self.phase = CommitPhase::Terminal;
+        self.persist_state()
+            .map_err(|e| format!("Committed in memory but the journal refused the record: {e}"))?;
 
         info!(
             "Committed transaction {} across all shards",
@@ -226,6 +278,8 @@ impl TwoPhaseCommitCoordinator {
         self.phase = CommitPhase::Aborting;
         self.lifecycle.status = CrossShardTransactionStatus::AbortedPrepare;
         self.lifecycle.abort_reason = Some(reason.clone());
+        self.persist_state()
+            .map_err(|e| format!("Aborted in memory but the journal refused the record: {e}"))?;
 
         info!(
             "Aborting transaction {}: {}",
@@ -294,6 +348,10 @@ pub struct CoordinatorManager {
 
     /// Current block height
     pub current_height: u64,
+
+    /// Directory that receives one write-ahead journal per coordinated
+    /// transaction. When unset, decisions live only in memory.
+    journal_dir: Option<PathBuf>,
 }
 
 impl Default for CoordinatorManager {
@@ -310,7 +368,23 @@ impl CoordinatorManager {
             terminal_transactions: BTreeMap::new(),
             shard_validator_keys: BTreeMap::new(),
             current_height: 0,
+            journal_dir: None,
         }
+    }
+
+    /// Make every coordinated transaction write its decisions ahead to
+    /// `<dir>/<transaction>.jsonl`. The directory is created if missing.
+    pub fn set_journal_dir(&mut self, dir: impl Into<PathBuf>) -> Result<(), String> {
+        let dir = dir.into();
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Cannot create 2PC journal directory {}: {e}", dir.display()))?;
+        self.journal_dir = Some(dir);
+        Ok(())
+    }
+
+    /// The journal directory, when durable coordination is enabled.
+    pub fn journal_dir(&self) -> Option<&Path> {
+        self.journal_dir.as_deref()
     }
 
     /// Install the active validator-key snapshot for a shard.
@@ -361,8 +435,21 @@ impl CoordinatorManager {
         }
 
         let coordinator_shard = transaction.get_coordinator_shard();
-        let coordinator =
+        let transaction_id = transaction.id;
+        let mut coordinator =
             TwoPhaseCommitCoordinator::new(transaction, self.current_height, timeout_height);
+
+        if let Some(dir) = self.journal_dir.clone() {
+            let path = dir.join(format!("{}.jsonl", transaction_id.as_hex()));
+            match FileCoordinatorJournal::open(path) {
+                Ok(journal) => coordinator = coordinator.with_journal(Box::new(journal)),
+                Err(error) => warn!(
+                    "2PC journal for transaction {} unavailable; decisions will not be durable: {}",
+                    transaction_id.as_hex(),
+                    error
+                ),
+            }
+        }
 
         self.coordinators
             .insert(coordinator.transaction.id, coordinator);

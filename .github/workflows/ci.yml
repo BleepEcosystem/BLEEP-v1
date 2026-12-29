@@ -99,7 +99,20 @@ jobs:
           components: rustfmt
 
       - name: Check formatting
-        run: cargo fmt --all -- --check
+        run: |
+          set +e
+          cargo fmt --all -- --check > "$RUNNER_TEMP/rustfmt.diff" 2>&1
+          status=$?
+          if [ "$status" -ne 0 ]; then
+            # The job log is large and frequently truncated, so surface the diff
+            # itself as annotations: they are readable from the pull request and
+            # from the checks API.
+            head -n 150 "$RUNNER_TEMP/rustfmt.diff" | while IFS= read -r line; do
+              escaped=$(printf '%s' "$line" | sed -e 's/%/%25/g' -e 's/\r//g')
+              echo "::error title=rustfmt diff::$escaped"
+            done
+            exit 1
+          fi
 
   # ------------------------------------------------------------------ #
   #  2. CLIPPY LINTS                                                     #
@@ -246,9 +259,13 @@ jobs:
             2>&1 | tee test-results.txt || {
             echo "::error title=Workspace Tests failed::failing tests below"
             sed 's/\x1b\[[0-9;]*m//g' test-results.txt > test-results.txt.clean
-            grep -E "^---- |panicked at|^error: test failed|^error\[E|FAILED$|assertion|^ +left:|^ +right:" test-results.txt.clean | head -8 \
+            # Broader patterns, and the summary line is included: the previous
+            # list missed "test result: FAILED." and could emit no annotation at
+            # all, which made a red job impossible to diagnose without the log.
+            grep -nE "test result: FAILED|^failures:$|^---- |panicked at|^error: test failed|^error\[E|assertion|^ +left:|^ +right:" \
+              test-results.txt.clean | head -12 \
               | while IFS= read -r l; do echo "::error::$l"; done
-            echo "::error title=Workspace Tests failed output tail::$(tail -n 40 test-results.txt.clean | sed ':a;N;$!ba;s/\n/%0A/g')"
+            echo "::error title=Workspace Tests failed output tail::$(tail -n 60 test-results.txt.clean | sed ':a;N;$!ba;s/\n/%0A/g')"
             exit 1
           }
 

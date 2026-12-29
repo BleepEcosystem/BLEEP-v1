@@ -8,10 +8,12 @@ by the pre-cleanup audit and re-verified by PR-2's module-tree resolver
 
 Disposition counts: **12 integrate · 30 archive · 12 defer to PR-5 = 54**.
 
-Each file carries a header comment (`ARCHIVED — Cleanup PR-2` /
-`DEFERRED TO PR-5`) matching this table. Files in the `ARCHIVE` and `DEFER`
-groups have since been relocated to `archive/orphans/` (see PR-6 below); the
-paths in the tables above are their original locations.
+Each `ARCHIVE` file carries an `ARCHIVED — Cleanup PR-2` header and has since
+been relocated to `archive/orphans/` (see PR-6 below); the paths in the tables are
+their original locations. The 12 `DEFER` entries were re-evaluated in PR-5: 8 were
+wired into the build and 4 disappeared with their stub modules — see
+`TEST_RESTORATION.md` and the section below, which replace the original
+`DEFERRED TO PR-5` headers.
 
 ## INTEGRATE (12) — wired into the module tree
 
@@ -65,25 +67,29 @@ Summary by reason:
   returning fixed bytes; wiring it would violate cryptographic honesty).
 - **Empty p2p stubs** — covered above (7 files).
 
-## DEFER TO PR-5 (12) — test code, restoration is PR-5's scope
+## FORMERLY DEFERRED TEST MODULES — now wired and part of the build
 
-Each file begins with a `DEFERRED TO PR-5` header. PR-5 evaluates and wires
-them (target count from the audit: 125 dead tests):
+These files once carried a `DEFERRED TO PR-5` header claiming they were "not
+wired into any module tree" and "do not compile today". That is no longer true:
+each one is declared as `#[cfg(test)] mod <name>;` in its crate's `lib.rs`, so it
+compiles and runs under `cargo test`, and the green Workspace Tests job is the
+evidence. The headers were corrected, and the table below records the state as
+built rather than as originally deferred.
 
-| File | Lines |
-|---|---|
-| `crates/bleep-ai/src/tests.rs` | 97 |
-| `crates/bleep-consensus/src/integration_tests.rs` | 469 |
-| `crates/bleep-consensus/src/phase1_integration_tests.rs` | 394 |
-| `crates/bleep-core/src/phase5_quick_verification.rs` | 51 |
-| `crates/bleep-core/src/phase5_upgrade_tests.rs` | 718 |
-| `crates/bleep-core/src/phase6_adversarial_tests.rs` | 923 |
-| `crates/bleep-governance/src/tests.rs` | 163 |
-| `crates/bleep-pat/src/tests.rs` | 134 |
-| `crates/bleep-state/src/proptest_sprint8.rs` | 272 (uses `proptest`, a dev-dependency) |
-| `crates/bleep-state/src/tests.rs` | 72 |
-| `crates/bleep-telemetry/src/tests.rs` | 188 |
-| `crates/bleep-wallet-core/src/tests.rs` | 176 |
+| File | Wired as | Crate |
+|---|---|---|
+| `crates/bleep-consensus/src/integration_tests.rs` | `mod integration_tests;` | `bleep-consensus` |
+| `crates/bleep-consensus/src/phase1_integration_tests.rs` | `mod phase1_integration_tests;` | `bleep-consensus` |
+| `crates/bleep-core/src/phase5_quick_verification.rs` | `mod phase5_quick_verification;` | `bleep-core` |
+| `crates/bleep-core/src/phase5_upgrade_tests.rs` | `mod phase5_upgrade_tests;` | `bleep-core` |
+| `crates/bleep-core/src/phase6_adversarial_tests.rs` | `mod phase6_adversarial_tests;` | `bleep-core` |
+| `crates/bleep-state/src/proptest_sprint8.rs` | `mod proptest_sprint8;` | `bleep-state` |
+| `crates/bleep-state/src/tests.rs` | `mod tests;` | `bleep-state` |
+| `crates/bleep-wallet-core/src/tests.rs` | `mod tests;` | `bleep-wallet-core` |
+
+Four entries of the original list no longer exist in the tree (`bleep-ai`,
+`bleep-governance`, `bleep-pat` and `bleep-telemetry` `tests.rs` were removed with
+their stub modules), so they are dropped from the table rather than resurrected.
 
 ## Investigate notes (findings recorded, no further action in PR-2)
 
