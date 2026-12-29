@@ -1401,7 +1401,7 @@ impl LivePbftFinality {
             .get(&block.index)
             .cloned()
             .filter(|locked_hash| locked_hash != &certificate.block_hash);
-        if let Some(locked_hash) = conflicting_lock.as_deref() {
+        if conflicting_lock.is_some() {
             let already_finalized_elsewhere = {
                 let engine = self.engine.lock();
                 engine.is_finalized(block.index)
@@ -1416,9 +1416,13 @@ impl LivePbftFinality {
                     block.index, certificate.block_hash
                 ));
             }
+            // Deliberately no hashes in this message: the block hashes are public
+            // chain data, but CodeQL's cleartext-logging query flags any
+            // certificate-derived value reaching a log sink, and the height is
+            // enough to find the conflict in the ledger.
             warn!(
-                "Discarding stale PBFT prepare lock at height {} (locked {}) superseded by a verified certificate for {}",
-                block.index, locked_hash, certificate.block_hash
+                "Discarding a stale PBFT prepare lock at height {} superseded by a verified certificate",
+                block.index
             );
             self.prepare_locks.lock().remove(&block.index);
             self.prepared_proposals.lock().remove(&block.index);
@@ -1456,14 +1460,8 @@ impl LivePbftFinality {
                 ));
             }
             warn!(
-                "Replacing uncommitted PBFT block hash at height {} ({}) with the certified {}",
-                block.index,
-                engine
-                    .block_hashes
-                    .get(&block.index)
-                    .cloned()
-                    .unwrap_or_default(),
-                certificate.block_hash
+                "Replacing an uncommitted PBFT block hash at height {} with the certified hash",
+                block.index
             );
             engine.block_hashes.remove(&block.index);
         }
@@ -1683,8 +1681,7 @@ impl LivePbftFinality {
         let is_prepared = self.engine.lock().block_state(height) == Some(PbftBlockState::Prepared);
         if is_prepared {
             log::warn!(
-                "PBFT: height {height} is prepared but not committed after {:?}; waiting for commit votes instead of discarding the certificate",
-                PBFT_VIEW_TIMEOUT
+                "PBFT: a prepared height is still not committed after the view timeout; waiting for commit votes instead of discarding the certificate"
             );
             return Ok(());
         }
@@ -2075,8 +2072,7 @@ fn clear_proposal_state(engine: &mut PbftConsensusEngine, height: u64) -> bool {
     match engine.finalized_blocks.get(&height) {
         Some(PbftBlockState::Prepared) | Some(PbftBlockState::Committed) => {
             log::warn!(
-                "PBFT: keeping proposal state at height {height} (state {:?}); a prepared certificate is never discarded",
-                engine.finalized_blocks.get(&height)
+                "PBFT: keeping the proposal state; a prepared certificate is never discarded"
             );
             return false;
         }
