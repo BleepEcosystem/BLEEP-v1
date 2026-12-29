@@ -99,6 +99,53 @@ jobs:
           scripts/devnet/localnet.sh report --base-dir "$RUNNER_TEMP/localnet" \
             2>&1 | tee /tmp/localnet-report.txt || true
 
+      # Job logs and artifacts cannot be read back from where these runs are
+      # inspected, so the numbers that matter are published as annotations.
+      - name: Publish evidence summary
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+
+          base = pathlib.Path(os.environ["RUNNER_TEMP"]) / "localnet"
+
+          def notice(title, body):
+              print(f"::notice title={title}::{body}")
+
+          chaos = base / "chaos-report.json"
+          if chaos.is_file():
+              data = json.loads(chaos.read_text())
+              phases = ", ".join(
+                  f"{phase['phase']} {phase.get('seconds', 0):.1f}s" for phase in data.get("phases", [])
+              )
+              notice(
+                  "chaos",
+                  f"passed={data.get('passed')} killed=node-{data.get('killed')} "
+                  f"resync={data.get('resync_seconds')}s "
+                  f"agreement_height={(data.get('agreement') or {}).get('height')} "
+                  f"final_heights={data.get('final_heights')} "
+                  f"forbidden={data.get('log_fragments')} | {phases}",
+              )
+
+          finality = base / "finality-report.json"
+          if finality.is_file():
+              data = json.loads(finality.read_text())
+              gained = {
+                  name: node.get("heights_gained") for name, node in (data.get("nodes") or {}).items()
+              }
+              rate = [
+                  node.get("blocks_per_sec") for node in (data.get("nodes") or {}).values()
+              ]
+              notice(
+                  "finality",
+                  f"passed={data.get('passed')} sample={data.get('sample_secs')}s "
+                  f"heights_gained={gained} blocks_per_sec={rate} "
+                  f"agreed_height={data.get('agreed_height')} "
+                  f"distinct_hashes={(data.get('agreement') or {}).get('distinct')} "
+                  f"problems={data.get('problems')}",
+              )
+          PY
+
       - name: Node logs
         if: always()
         run: scripts/devnet/localnet.sh logs --base-dir "$RUNNER_TEMP/localnet" || true
