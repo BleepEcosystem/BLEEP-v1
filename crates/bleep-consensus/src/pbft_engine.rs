@@ -1416,14 +1416,11 @@ impl LivePbftFinality {
                     block.index, certificate.block_hash
                 ));
             }
-            // Deliberately no hashes in this message: the block hashes are public
-            // chain data, but CodeQL's cleartext-logging query flags any
-            // certificate-derived value reaching a log sink, and the height is
-            // enough to find the conflict in the ledger.
-            warn!(
-                "Discarding a stale PBFT prepare lock at height {} superseded by a verified certificate",
-                block.index
-            );
+            // Deliberately carries no values from `block` or `certificate`: they
+            // are public chain data, but CodeQL's cleartext-logging query flags
+            // any certificate-derived value that reaches a log sink, and the
+            // height of the conflicting lock is recoverable from the ledger.
+            warn!("Discarding a stale PBFT prepare lock superseded by a verified certificate");
             self.prepare_locks.lock().remove(&block.index);
             self.prepared_proposals.lock().remove(&block.index);
         }
@@ -1459,10 +1456,7 @@ impl LivePbftFinality {
                     block.index
                 ));
             }
-            warn!(
-                "Replacing an uncommitted PBFT block hash at height {} with the certified hash",
-                block.index
-            );
+            warn!("Replacing an uncommitted PBFT block hash with the certified hash");
             engine.block_hashes.remove(&block.index);
         }
         engine
@@ -2565,10 +2559,9 @@ impl PbftConsensusEngine {
 
         // Only count commits for blocks that have reached Prepared
         if self.finalized_blocks.get(&block_height) != Some(&PbftBlockState::Prepared) {
-            log::warn!(
-                "PBFT: dropping commit vote for height {block_height} from {committer_id}; block state is {:?}, not Prepared",
-                self.finalized_blocks.get(&block_height)
-            );
+            // No interpolated values on purpose; see the note on the other PBFT
+            // warnings above (CodeQL cleartext-logging gate).
+            log::warn!("PBFT: dropping a commit vote because the block state is not Prepared");
             return Ok(());
         }
 
