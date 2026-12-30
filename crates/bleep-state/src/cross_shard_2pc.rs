@@ -15,7 +15,7 @@ use crate::cross_shard_transaction::{
 };
 use crate::shard_registry::ShardId;
 use crate::two_phase_journal::{
-    CoordinatorJournal, CoordinatorJournalRecord, FileCoordinatorJournal,
+    recover_all, CoordinatorJournal, CoordinatorJournalRecord, FileCoordinatorJournal,
 };
 use log::{info, warn};
 use pqcrypto_sphincsplus::sphincsshake256fsimple;
@@ -289,6 +289,30 @@ impl TwoPhaseCommitCoordinator {
         Ok(())
     }
 
+    /// Mark an abort fully terminal after the shards have released their locks.
+    ///
+    /// `execute_abort` records the decision; this records that the abort has
+    /// actually been delivered. Keeping those as separate phases lets a crash
+    /// between them be resumed instead of looking like a completed abort.
+    pub fn finalize_abort(&mut self) -> Result<(), String> {
+        if self.phase != CommitPhase::Aborting {
+            return Err(format!("Cannot finalize abort in phase {:?}", self.phase));
+        }
+        if !matches!(
+            self.lifecycle.status,
+            CrossShardTransactionStatus::AbortedPrepare
+                | CrossShardTransactionStatus::AbortedTimeout
+        ) {
+            return Err("Cannot finalize an abort without an abort status".to_string());
+        }
+        self.phase = CommitPhase::Terminal;
+        if let Err(error) = self.persist_state() {
+            self.phase = CommitPhase::Aborting;
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Check if coordinator is in terminal state
     pub fn is_terminal(&self) -> bool {
         self.phase == CommitPhase::Terminal
@@ -479,7 +503,9 @@ impl CoordinatorManager {
                     let known_terminal = self
                         .coordinators
                         .get(&transaction_id)
-                        .is_some_and(TwoPhaseCommitCoordinator::is_terminal)
+                        .is_some_and(|coordinator| {
+                            coordinator.phase == CommitPhase::Terminal
+                        })
                         || self.terminal_transactions.contains_key(&transaction_id);
                     if known_terminal {
                         report.terminal += 1;
@@ -488,7 +514,7 @@ impl CoordinatorManager {
                     }
                     continue;
                 }
-                if coordinator.is_terminal() {
+                if coordinator.phase == CommitPhase::Terminal {
                     self.terminal_transactions
                         .insert(transaction_id, coordinator.get_state_snapshot());
                     report.terminal += 1;
@@ -700,7 +726,11 @@ impl CoordinatorManager {
     /// This is what a restart has to resume: every one of these owes shards a
     /// COMMIT or an abort.
     pub fn active_transaction_ids(&self) -> Vec<TransactionId> {
-        self.coordinators.keys().copied().collect()
+        self.coordinators
+            .iter()
+            .filter(|(_, coordinator)| coordinator.phase != CommitPhase::Terminal)
+            .map(|(id, _)| *id)
+            .collect()
     }
 }
 

@@ -325,6 +325,27 @@ impl Coordinator {
         }
     }
 
+    /// Deliver an abort and record that delivery before archiving it.
+    fn finish_abort(&mut self, shards: &mut Shards, id: TransactionId, reason: &str) {
+        let status = self.status_of(id);
+        if !matches!(
+            status,
+            Some(CrossShardTransactionStatus::AbortedPrepare)
+                | Some(CrossShardTransactionStatus::AbortedTimeout)
+        ) {
+            self.coordinator_mut(id)
+                .execute_abort(reason.to_string())
+                .expect("abort is journaled");
+        }
+        shards.abort(id);
+        self.coordinator_mut(id)
+            .finalize_abort()
+            .expect("abort delivery is journaled");
+        // advance_block performs the manager's normal terminal archive step.
+        let height = self.manager.current_height;
+        self.manager.advance_block(height);
+    }
+
     fn receipts(&self, id: TransactionId) -> BTreeMap<ShardId, CrossShardReceipt> {
         SHARDS
             .iter()
@@ -445,18 +466,16 @@ fn resume(coordinator: &mut Coordinator, shards: &mut Shards) -> Duration {
     for id in coordinator.manager.active_transaction_ids() {
         match coordinator.phase_of(id).expect("active coordinator has a phase") {
             CommitPhase::PreparingPhase => {
-                coordinator
-                    .coordinator_mut(id)
-                    .execute_abort("recovered before a decision".to_string())
-                    .expect("abort is journaled");
-                shards.abort(id);
+                coordinator.finish_abort(shards, id, "recovered before a decision");
             }
             // The decision is durable and may already have reached a shard:
             // resend, never re-decide.
             CommitPhase::ReadyToCommit | CommitPhase::CommittingPhase => {
                 coordinator.finish_commit(shards, id);
             }
-            CommitPhase::Aborting => shards.abort(id),
+            CommitPhase::Aborting => {
+                coordinator.finish_abort(shards, id, "recovered abort decision");
+            }
             // Nothing to resume: the decision is final and already journaled.
             CommitPhase::Terminal => {}
         }
@@ -512,6 +531,11 @@ fn exercise(crash: CrashPoint) -> Duration {
                 shards.commits_received(tx_id),
                 vec![0, 0],
                 "{crash:?}: a shard received COMMIT for an aborted transaction"
+            );
+            assert_eq!(
+                shards.aborts_received(),
+                vec![1, 1],
+                "{crash:?}: recovery must deliver ABORT to every shard"
             );
         }
         Outcome::Commits => {

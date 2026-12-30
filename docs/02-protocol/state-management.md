@@ -50,11 +50,11 @@ code path the node uses, and asserts what actually matters about the effect:
 | after the first shard committed | `CommittingPhase`, one shard applied | resend to all; the applied shard must not apply twice |
 | after every shard committed | `CommittingPhase`, all applied, no receipts | resend, collect receipts, finish |
 | while writing the terminal record | `CommittingPhase` plus a torn tail | discard the torn line, finish as above |
-| after the abort decision | `Aborting` / `AbortedPrepare` | never apply; no shard may see a COMMIT |
+| after the abort decision | `Aborting` / `AbortedPrepare` | deliver ABORT to every shard, then finish as aborted; never apply or COMMIT |
 | after a clean commit | `Terminal` | nothing; it stays terminal across further restarts |
 
 Every commit row asserts each shard applied the transaction **exactly once**;
-every abort row asserts nothing was applied and no shard received a COMMIT. The
+every abort row asserts nothing was applied, every shard received ABORT, and no shard received a COMMIT. The
 modelled shard is idempotent by transaction id, because a resent COMMIT is normal
 in 2PC and a second *effect* is not. Recovery is additionally asserted to finish
 inside a five-second budget, and the measured per-crash-point timings are printed
