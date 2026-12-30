@@ -184,7 +184,7 @@ Each tranche is independently mergeable, CI-proven, and leaves the tree green.
 ### Tranche 2 — State and sharding
 
 - Decide the single source of truth for value: full `StateManager` per shard, or the projection with a documented reconciliation boundary.
-- Crash matrix for cross-shard 2PC: kill at every prepare/commit/persist step, restart, assert exactly-once effect and no partial application.
+- **Done (2026-12-29)** — Crash matrix for cross-shard 2PC: `crates/bleep-state/src/two_phase_crash_matrix.rs` kills the coordinator at nine points (before/after each decision, after one shard committed, after all, torn terminal record, abort path, clean commit), reboots from the journal directory, and asserts every shard applied the transaction exactly once — or never, on the abort path. It found that the journal was written and never replayed; `CoordinatorManager::recover_from_disk()` now replays it and the node refuses to start if a journal cannot be read. Documented in `docs/02-protocol/state-management.md`.
 - Wire `crates/bleep-state/src/tests.rs` (currently unwired) or fold it into the module tree.
 - Snapshot upgrade path: v1 → v2 migration or an explicit, tested refusal.
 
