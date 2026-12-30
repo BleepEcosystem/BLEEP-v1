@@ -12,6 +12,7 @@ use std::sync::{Arc, RwLock};
 use crate::block::Block;
 use crate::block_validation::BlockValidator;
 use crate::transaction_pool::TransactionPool;
+use bleep_state::value::{narrow_balance, widen_wire_amount, Value};
 
 // ─── In-memory account state ─────────────────────────────────────────────────
 
@@ -37,13 +38,20 @@ impl BlockchainState {
         }
     }
 
-    /// Query the authoritative balance through its u64 compatibility view.
-    pub fn balance_of(&self, address: &str) -> Result<u64, String> {
+    /// Query the authoritative balance in the canonical ledger representation.
+    pub fn balance_value(&self, address: &str) -> Result<Value, String> {
         let state_manager = self
             .state_manager
             .as_ref()
             .ok_or_else(|| "Authoritative balance view is unavailable".to_string())?;
-        u64::try_from(state_manager.lock().get_balance(address))
+        Ok(state_manager.lock().get_balance(address))
+    }
+
+    /// Query the authoritative balance through its checked `u64` compatibility
+    /// view. This is a narrowing edge, not the ledger's representation.
+    pub fn balance_of(&self, address: &str) -> Result<u64, String> {
+        let balance = self.balance_value(address)?;
+        narrow_balance(balance)
             .map_err(|error| format!("balance for {address} does not fit u64: {error}"))
     }
 
@@ -57,7 +65,7 @@ impl BlockchainState {
             .as_ref()
             .ok_or_else(|| "Authoritative balance view is unavailable".to_string())?;
         let state_manager = state_manager.lock();
-        let mut staged = HashMap::new();
+        let mut staged = HashMap::<String, Value>::new();
         for tx in &block.transactions {
             if tx.amount == 0 {
                 return Err("Zero-amount transaction rejected".to_string());
@@ -69,13 +77,10 @@ impl BlockchainState {
             )?;
             let sender_balance = match staged.get(&tx.sender) {
                 Some(balance) => *balance,
-                None => u64::try_from(state_manager.get_balance(&tx.sender)).map_err(|error| {
-                    format!("balance for {} does not fit u64: {error}", tx.sender)
-                })?,
+                None => state_manager.get_balance(&tx.sender),
             };
-            let total_debit = tx
-                .amount
-                .checked_add(tx.fee)
+            let total_debit = widen_wire_amount(tx.amount)
+                .checked_add(widen_wire_amount(tx.fee))
                 .ok_or_else(|| "Transaction amount plus fee overflow".to_string())?;
             let next_sender = sender_balance.checked_sub(total_debit).ok_or_else(|| {
                 format!(
@@ -85,20 +90,18 @@ impl BlockchainState {
             })?;
             let receiver_balance = match staged.get(&receiver) {
                 Some(balance) => *balance,
-                None => u64::try_from(state_manager.get_balance(&receiver))
-                    .map_err(|error| format!("balance for {receiver} does not fit u64: {error}"))?,
+                None => state_manager.get_balance(&receiver),
             };
             let next_receiver = receiver_balance
-                .checked_add(tx.amount)
+                .checked_add(widen_wire_amount(tx.amount))
                 .ok_or_else(|| format!("Balance overflow for {receiver}"))?;
             let treasury = "bleep:treasury:transaction-fees";
             let treasury_balance = match staged.get(treasury) {
                 Some(balance) => *balance,
-                None => u64::try_from(state_manager.get_balance(treasury))
-                    .map_err(|error| format!("fee treasury balance does not fit u64: {error}"))?,
+                None => state_manager.get_balance(treasury),
             };
             let next_treasury = treasury_balance
-                .checked_add(tx.fee)
+                .checked_add(widen_wire_amount(tx.fee))
                 .ok_or_else(|| "Transaction fee treasury balance overflow".to_string())?;
             staged.insert(tx.sender.clone(), next_sender);
             staged.insert(receiver, next_receiver);

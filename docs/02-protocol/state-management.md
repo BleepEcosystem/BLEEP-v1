@@ -23,6 +23,55 @@ The crate README and `docs/shard_recovery.md` provide additional implementation 
 
 Source modules are present and the crate's tests run under `cargo test -p bleep-state`. Cross-shard 2PC now has a crash matrix with real journal files (below); the rest of this document's recovery claims have not been validated on independent hosts, and local recovery descriptions are not evidence of sustained operational resilience.
 
+## Value representation and reconciliation boundary
+
+**`StateManager` is the single authority for account value.** Its RocksDB
+`AccountState.balance` and sparse Merkle trie use `value::Value` (`u128`
+micro-BLEEP), and the shard anomaly detector uses the same protocol supply cap.
+The compact `state_storage::BlockchainState` is a per-shard projection/cache, not
+a second authoritative ledger. The live node path opens one `StateManager` and
+shares it with the core, mempool, consensus, and RPC views; the shard projection
+must not be used as an independent source of truth.
+
+The projection and `ShardTransfer` arithmetic also use `Value`. Compact shard
+wire transactions and legacy block-body transactions retain `u64` amounts because
+that is their existing external format. `value::widen_wire_amount` widens those
+values losslessly. The legacy `bleep_core::blockchain::BlockchainState::balance_of`
+API remains a `u64` compatibility view, but it now calls the checked
+`value::narrow_balance` conversion and returns an error instead of truncating or
+wrapping an out-of-range balance. `balance_value` exposes the canonical `u128`
+view to new callers. No money conversion uses a truncating `as` cast.
+
+The explicit reconciliation seam is
+`BLEEPShardingModule::reconcile_shard_state` (also exposed by `ShardManager` as
+`reconcile_state_for_shard`). It compares only accounts routed to the requested
+shard, treats an absent balance and an explicit zero as equivalent, and rejects
+both a balance mismatch and an account stored in the wrong shard. It is
+read-only: it never copies either side over the other. A caller must treat an
+error as a fail-closed recovery condition and resync or rebuild the projection;
+reconciliation does not authorize a transfer or repair state implicitly.
+
+The compact shard `Transaction` has no fee field, and `ShardTransfer::new`
+therefore models fee-less movement. Fee-bearing canonical block transfers must be
+applied through `StateManager`; using the compact projection for such a transfer
+must not silently drop the fee. If the authoritative ledger includes that fee,
+reconciliation reports the resulting balance divergence instead of accepting the
+projection.
+
+### Snapshot format boundary
+
+There are two independent envelope versions:
+
+| Store | Current format | Refusal behavior |
+|---|---|---|
+| Per-shard `BLEEPSH1` snapshot (`shard_manager.rs`) | v2, with `u128` projection balances | v1 (the legacy `u64` balance layout) and unknown versions are refused before decoding; the operator must archive the file and resync the shard |
+| RocksDB snapshot manifest (`state_manager.rs`) | manifest version 1 | any other manifest version is refused during restore, before snapshot checksum/restoration |
+
+The shard tests exercise a real legacy v1 payload, current v2 acceptance,
+unknown-version refusal, and read-only reconciliation. The RocksDB snapshot test
+also checks unsupported manifest-version refusal. These are distinct from the
+2PC journal format and do not migrate either snapshot format silently.
+
 ## Required specification content
 
 A future state specification should define:

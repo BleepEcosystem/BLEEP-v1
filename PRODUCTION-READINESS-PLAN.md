@@ -34,7 +34,7 @@ The register's "Partially Implemented" label conflates two very different situat
 | Wallet and key management | Partially Implemented | Argon2id (19 MiB, t=2) → AES-256-GCM with the address as AAD, `BWK2` magic, atomic temp+fsync+rename, 0700 dir / 0600 file, symlink rejection, derivation-version validation, `Zeroizing` throughout, legacy-format migration | **Review + custody**: no HSM/PKCS#11 backend, no operational key ceremony, no independent review. Not a code hole. |
 | PBFT and PoS consensus | Partially Implemented | 3,681-line PBFT engine, view change, finality gadget, slashing engine, chaos engine (504 lines), safety invariants (326 lines), committee snapshot and vote gossip wired in `src/node/mod.rs` | **Evidence**: no multi-process or multi-host agreement run ever recorded |
 | Cross-shard 2PC and recovery | Partially Implemented | `cross_shard_2pc.rs`, locking, recovery, rollback engine, staged-clone commits, per-shard slashing | **Evidence + crash matrix**: restart mid-commit is untested outside unit scope |
-| Shard state projection | Partially Implemented | Typed `ShardTransfer`, u128 money, snapshot v2, staging | **Architecture**: projection ≠ `StateManager`; two representations of value |
+| Shard state projection | Partially Implemented | `StateManager` is authoritative; typed `ShardTransfer`, shared `Value` (`u128`), snapshot v2, staging, read-only reconciliation | **Verification**: projection is a cache, not a second ledger; current-head CI and snapshot tests must be green before closure |
 | BLEEP Connect EVM verification | Partially Implemented | Header-chain, tx-inclusion, receipt-inclusion, `BleepFulfill` event verification, `SourceChainVerifier` trait, fail-closed default | **Coverage**: only EVM and BLEEP verifiers exist; 16 declared chain IDs have none |
 | BIP documentation process | Partially Implemented | Templates and drafts present | **Ratification**: owner assignment and review |
 | Documentation checks | Partially Implemented | Local checker + CI workflow; 125 files, 53 BPDS, 373 links green | **External links / technical claim review** |
@@ -183,10 +183,10 @@ Each tranche is independently mergeable, CI-proven, and leaves the tree green.
 
 ### Tranche 2 — State and sharding
 
-- Decide the single source of truth for value: full `StateManager` per shard, or the projection with a documented reconciliation boundary.
+- **Decision (2026-12-30)** — `StateManager` is the single authority for value. `state_storage::BlockchainState` is a per-shard projection/cache, not an independent ledger. `value.rs` defines the shared `u128` representation and checked wire/compatibility conversions; the core `u64` API is a checked narrowing view. `ShardManager::reconcile_state_for_shard` is the read-only reconciliation boundary: it rejects mismatches and wrong-shard accounts and never overwrites either side. Snapshot v1/unknown shard versions and unsupported RocksDB manifest versions are refused explicitly.
 - **Done (2026-12-29)** — Crash matrix for cross-shard 2PC: `crates/bleep-state/src/two_phase_crash_matrix.rs` kills the coordinator at nine points (before/after each decision, after one shard committed, after all, torn terminal record, abort path, clean commit), reboots from the journal directory, and asserts every shard applied the transaction exactly once — or never, on the abort path. It found that the journal was written and never replayed; `CoordinatorManager::recover_from_disk()` now replays it and the node refuses to start if a journal cannot be read. Documented in `docs/02-protocol/state-management.md`; focused run [52670881385](https://github.com/darulfikr62-droid/BLEEP-v1/actions/runs/52670881385) passed and recorded the per-crash-point timings.
-- Wire `crates/bleep-state/src/tests.rs` (currently unwired) or fold it into the module tree.
-- Snapshot upgrade path: v1 → v2 migration or an explicit, tested refusal.
+- **Done** — `crates/bleep-state/src/tests.rs` is wired through `#[cfg(test)] mod tests;` in `lib.rs`; it runs with the crate's library tests.
+- **Implemented; current-head verification pending** — Snapshot upgrade path is an explicit refusal, not a silent migration: shard v1 (legacy `u64` layout) and unknown versions are refused with an operator remedy, current v2 is accepted, and unsupported RocksDB manifest versions are refused on restore. Tests and the format boundary are documented in `docs/02-protocol/state-management.md`.
 
 **Definition of done:** crash matrix green; one representation of value; recovery documented with observed timings.
 

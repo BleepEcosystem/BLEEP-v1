@@ -12,9 +12,10 @@
 //! its balances.
 
 use crate::state_storage::BlockchainState;
+use crate::value::Value;
 
-/// Hard supply cap in micro-BLEEP (200,000,000 BLEEP × 10^6).
-pub const SUPPLY_CAP_MICRO: u128 = 200_000_000 * 1_000_000;
+/// Hard supply cap in micro-BLEEP, shared with the authoritative ledger.
+pub const SUPPLY_CAP_MICRO: Value = crate::value::MAX_SUPPLY;
 
 /// A deterministic invariant violation in a shard's balance projection.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -20,6 +20,7 @@ bleep-state
 ├── state_manager              — Primary interface for all state reads and writes
 ├── state_merkle               — 256-level Sparse Merkle Trie (SHA3-256); fixed 8,192-byte proofs
 ├── state_storage              — Per-shard account projection (u128 micro-BLEEP, typed errors)
+├── value                      — Canonical u128 value and checked wire/compatibility conversions
 ├── ai                         — Deterministic state-anomaly detector (no model, no randomness)
 │
 ├── Sharding (10 shards)
@@ -95,9 +96,10 @@ manager.apply(state_diff)?;   // atomic WriteBatch, sync=true
 
 ## Shard State Projection (`state_storage.rs`)
 
-The shard path is a **projection** of one shard's accounts, not the full
-`StateManager` above. It exists so a shard can be evaluated in isolation while a
-2PC prepare is in flight, and it has deliberately narrow, panic-free semantics:
+The shard path is a **projection/cache** of one shard's accounts, not a second
+authoritative ledger. `StateManager` remains the sole owner of value. The
+projection exists so a shard can be evaluated in isolation while a 2PC prepare
+is in flight, and it has deliberately narrow, panic-free semantics:
 
 ```rust
 pub struct ShardTransfer {
@@ -115,8 +117,11 @@ pub enum StateUpdateError {
 }
 ```
 
-- Balances are `u128` micro-BLEEP (8 decimals, matching `tokenomics.decimals`),
-  so no shard accounting runs in a narrower unit than the ledger.
+- Balances are `value::Value` (`u128` micro-BLEEP, 8 decimals, matching
+  `tokenomics.decimals`), so no shard accounting runs in a narrower unit than
+  the ledger. Compact wire `u64` amounts are widened losslessly; the legacy
+  core `u64` balance view narrows only through the checked compatibility
+  conversion and rejects overflow.
 - `update_state` stages a clone of the shard state, sorts the touched accounts
   and only then swaps it in. A rejected transfer therefore leaves the shard
   exactly as it was — no partial credit, no half-applied fee.
@@ -127,14 +132,22 @@ pub enum StateUpdateError {
   insertion order.
 
 `shard_manager` commits through this projection and serialises snapshots with
-the `BLEEPSH1` magic. **Snapshot version 2** is current; version 1 snapshots are
-rejected instead of being misread, so a downgrade cannot silently reinterpret
-balances.
+the `BLEEPSH1` magic. **Snapshot version 2** is current; version 1 snapshots
+(with the legacy `u64` balance layout) and unknown versions are rejected instead
+of being misread. The RocksDB snapshot manifest has its own independent version
+(1), and unsupported manifest versions are refused on restore.
+
+`ShardManager::reconcile_state_for_shard` is the read-only reconciliation
+boundary between the projection and authoritative `StateManager`. It compares
+accounts routed to the shard, treats absent and zero balances as equivalent,
+and rejects mismatches or accounts stored in the wrong shard. It never silently
+copies state from either side; callers must fail closed and resync on divergence.
 
 `ai::anomaly_detector::detect_state_anomalies` is a deterministic detector (no
-model, no randomness): it reports balances above the 200,000,000 BLEEP supply
-cap, accounts whose key and stored shard disagree, and a root whose total does
-not match the account sum. Same input, same output, every node.
+model, no randomness): it reports balances above the shared protocol supply cap,
+empty or padded account names, and a root/balance-presence mismatch. It does not
+reconcile the projection with `StateManager`; that separate boundary is described
+above. Same input, same output, every node.
 
 ---
 

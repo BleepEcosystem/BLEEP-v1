@@ -1,7 +1,9 @@
 use crate::consensus::BLEEPAdaptiveConsensus;
 use crate::p2p::P2PNode;
+use crate::state_manager::StateManager;
 use crate::state_storage::{BlockchainState, ShardTransfer, StateUpdateError};
 use crate::transaction::Transaction;
+use crate::value::{widen_wire_amount, Value};
 use log::{error, info, warn};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -33,6 +35,55 @@ pub enum BLEEPError {
     BroadcastFailed,
     Other(String),
 }
+
+/// Failure to reconcile a shard projection with the authoritative ledger.
+///
+/// Reconciliation is deliberately read-only. A mismatch is an error: copying
+/// either side over the other could hide a lost commit or a divergent shard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValueReconciliationError {
+    InvalidShard,
+    MutexPoisoned,
+    AccountOutsideShard {
+        shard_id: u64,
+        account: String,
+        routed_shard_id: u64,
+    },
+    BalanceMismatch {
+        shard_id: u64,
+        account: String,
+        projected: Value,
+        authoritative: Value,
+    },
+}
+
+impl std::fmt::Display for ValueReconciliationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidShard => write!(formatter, "shard is not available for reconciliation"),
+            Self::MutexPoisoned => write!(formatter, "shard manager lock is poisoned"),
+            Self::AccountOutsideShard {
+                shard_id,
+                account,
+                routed_shard_id,
+            } => write!(
+                formatter,
+                "shard {shard_id} projection contains {account}, which routes to shard {routed_shard_id}"
+            ),
+            Self::BalanceMismatch {
+                shard_id,
+                account,
+                projected,
+                authoritative,
+            } => write!(
+                formatter,
+                "shard {shard_id} balance for {account} is {projected}, but StateManager has {authoritative}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ValueReconciliationError {}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueuedTransaction {
@@ -141,6 +192,59 @@ impl BLEEPShardingModule {
 
     pub fn get_shard_state(&self, shard_id: u64) -> Option<BlockchainState> {
         self.shard_states.get(&shard_id).cloned()
+    }
+
+    /// Compare this shard's value projection with the authoritative ledger.
+    ///
+    /// Only accounts routed to `shard_id` participate. Missing and zero balances
+    /// are equivalent, matching `StateManager`'s sparse account representation.
+    /// The method never mutates either side; a divergence is returned to the
+    /// caller instead of being silently resolved in favour of either ledger.
+    pub fn reconcile_shard_state(
+        &self,
+        shard_id: u64,
+        authoritative: &StateManager,
+    ) -> Result<(), ValueReconciliationError> {
+        let shard_count = self.shards.len() as u64;
+        if shard_count == 0 || !self.shards.contains_key(&shard_id) {
+            return Err(ValueReconciliationError::InvalidShard);
+        }
+        let projected = self
+            .shard_states
+            .get(&shard_id)
+            .ok_or(ValueReconciliationError::InvalidShard)?;
+        for account in projected.balances.keys() {
+            let routed_shard_id = Self::route_account(account, shard_count);
+            if routed_shard_id != shard_id {
+                return Err(ValueReconciliationError::AccountOutsideShard {
+                    shard_id,
+                    account: account.clone(),
+                    routed_shard_id,
+                });
+            }
+        }
+
+        let authoritative_balances = authoritative.export_balances();
+        let mut accounts = std::collections::BTreeSet::new();
+        accounts.extend(projected.balances.keys().cloned());
+        accounts.extend(authoritative_balances.keys().cloned());
+
+        for account in accounts {
+            if Self::route_account(&account, shard_count) != shard_id {
+                continue;
+            }
+            let projected_balance = projected.get_balance(&account);
+            let authoritative_balance = authoritative_balances.get(&account).copied().unwrap_or(0);
+            if projected_balance != authoritative_balance {
+                return Err(ValueReconciliationError::BalanceMismatch {
+                    shard_id,
+                    account,
+                    projected: projected_balance,
+                    authoritative: authoritative_balance,
+                });
+            }
+        }
+        Ok(())
     }
 
     /// Load a persisted shard snapshot when initializing or recovering a node.
@@ -342,8 +446,10 @@ impl BLEEPShardingModule {
         Ok(())
     }
 
-    /// Apply a single-shard transfer only after its transaction has reached
-    /// canonical commit. Cross-shard transfers must use the 2PC coordinator.
+    /// Apply a single-shard, fee-less transfer only after its transaction has
+    /// reached canonical commit. Cross-shard transfers must use the 2PC
+    /// coordinator. The compact wire transaction has no fee field; fee-bearing
+    /// canonical transfers belong to `StateManager`, not this projection.
     pub fn apply_committed_transaction(
         &mut self,
         home_shard_id: u64,
@@ -410,8 +516,9 @@ impl BLEEPShardingModule {
             .get(&home_shard_id)
             .ok_or(BLEEPError::InvalidShard)?
             .get_balance(&transaction.from);
-        // The wire transaction carries a u64 amount; shard balances are u128.
-        let amount = u128::from(transaction.amount);
+        // The compact wire transaction carries u64; the shared ledger value
+        // representation is u128. Widening is lossless and never truncates.
+        let amount = widen_wire_amount(transaction.amount);
         if transaction.amount == 0 || sender_balance < amount {
             return Err(BLEEPError::Other(format!(
                 "transaction {} has zero amount or insufficient sender balance",
@@ -458,11 +565,7 @@ impl BLEEPShardingModule {
             .ok_or(BLEEPError::InvalidShard)?;
         // The shard projection tracks value movement only; the wire transaction
         // carries a u64 amount, which widens losslessly into the u128 ledger.
-        let transfer = ShardTransfer::new(
-            transaction.from.clone(),
-            transaction.to.clone(),
-            u128::from(transaction.amount),
-        );
+        let transfer = ShardTransfer::new(transaction.from.clone(), transaction.to.clone(), amount);
         updated_state
             .update_state(std::slice::from_ref(&transfer))
             .map_err(|error: StateUpdateError| {
@@ -688,6 +791,22 @@ impl ShardManager {
         sharding.get_shard_state(shard_id)
     }
 
+    /// Reconcile a shard projection without changing either ledger.
+    ///
+    /// This is the explicit boundary between the compact shard projection and
+    /// the authoritative RocksDB `StateManager`. Callers must handle a mismatch
+    /// as a recovery/fail-closed condition, not overwrite the projection.
+    pub fn reconcile_state_for_shard(
+        &self,
+        shard_id: u64,
+        authoritative: &StateManager,
+    ) -> Result<(), ValueReconciliationError> {
+        self.sharding_module
+            .lock()
+            .map_err(|_| ValueReconciliationError::MutexPoisoned)?
+            .reconcile_shard_state(shard_id, authoritative)
+    }
+
     /// Initializes the ShardManager with a given number of shards
     pub fn new(
         num_shards: u64,
@@ -749,9 +868,47 @@ mod tests {
         ))
     }
 
-    /// Build a minimal, well-formed snapshot envelope for `shard_id` with an
-    /// arbitrary version byte, so the recovery path can be driven without a
-    /// writer that no longer exists.
+    /// The v1 payload's balance width was different from the current projection.
+    /// Keep it in the test so the refusal is exercised with the old layout.
+    #[derive(Serialize)]
+    struct LegacyBlockchainState {
+        balances: HashMap<String, u64>,
+        metadata: HashMap<String, String>,
+        merkle_root: String,
+        shard_id: u64,
+    }
+
+    #[derive(Serialize)]
+    struct LegacyPersistedShard {
+        magic: [u8; 8],
+        version: u8,
+        shard_id: u64,
+        state: LegacyBlockchainState,
+        transactions: Vec<QueuedTransaction>,
+        committed_transaction_ids: Vec<u64>,
+    }
+
+    fn v1_snapshot_bytes(shard_id: u64) -> Vec<u8> {
+        let mut balances = HashMap::new();
+        balances.insert("alice".into(), 100);
+        let snapshot = LegacyPersistedShard {
+            magic: SHARD_SNAPSHOT_MAGIC,
+            version: SHARD_SNAPSHOT_VERSION_V1,
+            shard_id,
+            state: LegacyBlockchainState {
+                balances,
+                metadata: HashMap::new(),
+                merkle_root: String::new(),
+                shard_id,
+            },
+            transactions: Vec::new(),
+            committed_transaction_ids: Vec::new(),
+        };
+        bincode::serde::encode_to_vec(&snapshot, bincode::config::standard()).unwrap()
+    }
+
+    /// Build a minimal, well-formed current snapshot envelope with an arbitrary
+    /// version byte, so unknown-version refusal can be driven without a writer.
     fn snapshot_bytes_with_version(shard_id: u64, version: u8) -> Vec<u8> {
         let state = BlockchainState::new(shard_id);
         let snapshot = PersistedShard {
@@ -777,7 +934,7 @@ mod tests {
         .unwrap();
 
         let path = directory.join("shard-0.bin");
-        let v1 = snapshot_bytes_with_version(0, SHARD_SNAPSHOT_VERSION_V1);
+        let v1 = v1_snapshot_bytes(0);
         std::fs::write(&path, &v1).unwrap();
 
         let error = module
@@ -813,6 +970,114 @@ mod tests {
             format!("{error:?}").contains("unsupported format version 7"),
             "unexpected error: {error:?}"
         );
+    }
+
+    #[test]
+    fn current_v2_snapshot_is_accepted() {
+        let directory = persistence_dir();
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut module = BLEEPShardingModule::new_with_persistence_dir(
+            2,
+            directory.clone(),
+            Arc::new(P2PNode::new("test-node".into())),
+        )
+        .unwrap();
+        let current = snapshot_bytes_with_version(0, SHARD_SNAPSHOT_VERSION);
+        std::fs::write(directory.join("shard-0.bin"), &current).unwrap();
+
+        assert!(module.recover_shard_state(0).unwrap());
+        assert_eq!(module.get_shard_state(0).unwrap().shard_id, 0);
+        fs::remove_dir_all(directory).expect("test snapshot directory should be removed");
+    }
+
+    #[test]
+    fn reconciliation_is_read_only_and_rejects_divergence() {
+        let directory = persistence_dir();
+        let mut module = BLEEPShardingModule::new_with_persistence_dir(
+            2,
+            directory.clone(),
+            Arc::new(P2PNode::new("test-node".into())),
+        )
+        .expect("sharding module should initialize");
+        let account = "alice";
+        let shard_id = module.shard_for_account(account).unwrap();
+        let mut authoritative = StateManager::new();
+        authoritative.mint(account, 100).expect("fund account");
+        module
+            .shard_states
+            .get_mut(&shard_id)
+            .unwrap()
+            .balances
+            .insert(account.into(), 100);
+        let zero_account = (0..100)
+            .map(|index| format!("zero-{index}"))
+            .find(|candidate| {
+                candidate.as_str() != account
+                    && module.shard_for_account(candidate).unwrap() == shard_id
+            })
+            .expect("test should find another account in the same shard");
+        module
+            .shard_states
+            .get_mut(&shard_id)
+            .unwrap()
+            .balances
+            .insert(zero_account, 0);
+        module
+            .reconcile_shard_state(shard_id, &authoritative)
+            .expect("matching projection should reconcile");
+
+        authoritative
+            .set_balance(account, 101)
+            .expect("diverge ledger");
+        let before = module.get_shard_state(shard_id).unwrap();
+        let error = module
+            .reconcile_shard_state(shard_id, &authoritative)
+            .expect_err("divergent projection must not be accepted");
+        assert!(matches!(
+            error,
+            ValueReconciliationError::BalanceMismatch {
+                projected: 100,
+                authoritative: 101,
+                ..
+            }
+        ));
+        assert_eq!(module.get_shard_state(shard_id), Some(before));
+        fs::remove_dir_all(directory).expect("test snapshot directory should be removed");
+    }
+
+    #[test]
+    fn reconciliation_rejects_an_account_in_the_wrong_shard() {
+        let directory = persistence_dir();
+        let mut module = BLEEPShardingModule::new_with_persistence_dir(
+            2,
+            directory.clone(),
+            Arc::new(P2PNode::new("test-node".into())),
+        )
+        .expect("sharding module should initialize");
+        let account = (0..100)
+            .map(|index| format!("other-{index}"))
+            .find(|account| module.shard_for_account(account).unwrap() == 1)
+            .expect("test should find an account routed to shard 1");
+        module
+            .shard_states
+            .get_mut(&0)
+            .unwrap()
+            .balances
+            .insert(account.clone(), 1);
+        let authoritative = StateManager::new();
+
+        let error = module
+            .reconcile_shard_state(0, &authoritative)
+            .expect_err("an account routed elsewhere must not be hidden");
+        assert!(matches!(
+            error,
+            ValueReconciliationError::AccountOutsideShard {
+                shard_id: 0,
+                routed_shard_id: 1,
+                ..
+            }
+        ));
+        fs::remove_dir_all(directory).expect("test snapshot directory should be removed");
     }
 
     #[test]
