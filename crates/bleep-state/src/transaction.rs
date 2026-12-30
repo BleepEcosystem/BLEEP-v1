@@ -7,6 +7,8 @@
 pub struct Transaction {
     pub from: String,
     pub to: String,
+    /// Compact wire amount. Widen at the ledger boundary; never narrow a
+    /// `Value` into this field.
     pub amount: u64,
     pub id: u64,
 }

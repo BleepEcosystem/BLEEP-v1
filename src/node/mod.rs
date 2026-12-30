@@ -3030,19 +3030,43 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
     let coordinators = Arc::new(Mutex::new(CoordinatorManager::new()));
     {
         let mut coordinator_guard = coordinators.lock();
-        if let Err(error) =
-            coordinator_guard.set_journal_dir(Path::new(&state_dir).join("2pc-journals"))
-        {
-            warn!(
-                "2PC journal directory unavailable ({error}); coordinator decisions will not be durable"
-            );
-        }
+        // Install trust roots before replay: a recovered active transaction must
+        // not be mistaken for a validator-set rotation.
         for shard_number in 0u64..10 {
             if let Err(error) = coordinator_guard
                 .set_shard_validator_keys(ShardId(shard_number), vec![sphincs_pk.clone()])
             {
                 warn!("shard {shard_number} validator key registration failed: {error}");
             }
+        }
+        if let Err(error) =
+            coordinator_guard.set_journal_dir(Path::new(&state_dir).join("2pc-journals"))
+        {
+            warn!(
+                "2PC journal directory unavailable ({error}); coordinator decisions will not be durable"
+            );
+        } else {
+            // The journal is only worth writing if it is read back: without this
+            // replay a node restarts believing it coordinates nothing, and a
+            // transaction that had already been told to commit stays half done.
+            let report = coordinator_guard
+                .recover_from_disk()
+                .map_err(Box::<dyn Error>::from)?;
+            if !report.is_clean() {
+                for failure in &report.failures {
+                    error!(target: "bleep::critical", "2PC journal rejected: {failure}");
+                }
+                return Err(format!(
+                    "refusing to start: {} of {} 2PC journal(s) could not be replayed",
+                    report.failures.len(),
+                    report.journals
+                )
+                .into());
+            }
+            info!(
+                "  ✅ 2PC recovery: {} journal(s) replayed, {} active, {} already terminal",
+                report.journals, report.active, report.terminal
+            );
         }
     }
     let shard_layer = Arc::new(bleep_consensus::block_producer::ShardLayer::new(

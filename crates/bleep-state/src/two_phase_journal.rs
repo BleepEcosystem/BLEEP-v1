@@ -105,12 +105,50 @@ impl FileCoordinatorJournal {
             .append(true)
             .open(&path)
             .map_err(|error| format!("cannot open journal {}: {error}", path.display()))?;
+        repair_torn_tail(&path)?;
         Ok(Self { path })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
     }
+}
+
+/// Truncate a partial final line left behind by a crash mid-write.
+///
+/// Replay already ignores a torn tail, but ignoring it is not enough once the
+/// process starts appending again: the next record would be glued onto the
+/// partial bytes and turn into "corrupt, not at the tail" on the following
+/// replay — losing a record that had been written correctly. Repairing at open
+/// time keeps the file append-safe.
+fn repair_torn_tail(path: &Path) -> Result<(), String> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("cannot read journal {}: {error}", path.display())),
+    };
+    if bytes.is_empty() || bytes.last() == Some(&b'\n') {
+        return Ok(());
+    }
+    let keep = bytes
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map(|position| position + 1)
+        .unwrap_or(0);
+    let file = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|error| format!("cannot open journal {} to repair: {error}", path.display()))?;
+    file.set_len(keep as u64)
+        .map_err(|error| format!("cannot truncate torn journal tail: {error}"))?;
+    file.sync_all()
+        .map_err(|error| format!("cannot fsync repaired journal: {error}"))?;
+    log::warn!(
+        "truncated a torn final journal record at {} ({} byte(s) discarded)",
+        path.display(),
+        bytes.len() - keep
+    );
+    Ok(())
 }
 
 impl CoordinatorJournal for FileCoordinatorJournal {

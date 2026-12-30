@@ -29,6 +29,7 @@ pub mod state_manager;
 pub mod state_merkle;
 pub mod state_storage;
 pub mod two_phase_journal;
+pub mod value;
 
 // PHASE 4: SHARD SELF-HEALING & ROLLBACK
 pub mod phase4_recovery_orchestrator;
@@ -51,6 +52,8 @@ mod phase4_integration_tests;
 mod proptest_sprint8;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod two_phase_crash_matrix;
 
 pub use advanced_fault_detector::AdvancedFaultDetector;
 pub use rollback_engine::RollbackEngine;
