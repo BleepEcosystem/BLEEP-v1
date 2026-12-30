@@ -993,6 +993,7 @@ mod tests {
     #[test]
     fn reconciliation_is_read_only_and_rejects_divergence() {
         let directory = persistence_dir();
+        std::fs::create_dir_all(&directory).unwrap();
         let mut module = BLEEPShardingModule::new_with_persistence_dir(
             2,
             directory.clone(),
@@ -1048,6 +1049,7 @@ mod tests {
     #[test]
     fn reconciliation_rejects_an_account_in_the_wrong_shard() {
         let directory = persistence_dir();
+        std::fs::create_dir_all(&directory).unwrap();
         let mut module = BLEEPShardingModule::new_with_persistence_dir(
             2,
             directory.clone(),
