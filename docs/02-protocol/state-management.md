@@ -60,6 +60,21 @@ in 2PC and a second *effect* is not. Recovery is additionally asserted to finish
 inside a five-second budget, and the measured per-crash-point timings are printed
 by `cargo test -p bleep-state --lib two_phase_crash_matrix -- --nocapture`.
 
+The focused verification in [run 52664410800](https://github.com/darulfikr62-droid/BLEEP-v1/actions/runs/52664410800)
+passed. Its observed recovery timings were:
+
+```text
+before-any-vote=2.434µs
+after-first-vote=2.545µs
+after-ready-to-commit=58.185718ms
+after-commit-decision=16.468351ms
+after-first-shard-commit=16.796559ms
+after-all-shard-commits=16.624159ms
+torn-terminal-record=18.640683ms
+after-abort-decision=16.429546ms
+after-clean-commit=1.513µs
+```
+
 ### What the matrix found
 
 The journal was written and never read. `CoordinatorManager::set_journal_dir`
