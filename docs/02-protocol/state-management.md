@@ -60,19 +60,19 @@ in 2PC and a second *effect* is not. Recovery is additionally asserted to finish
 inside a five-second budget, and the measured per-crash-point timings are printed
 by `cargo test -p bleep-state --lib two_phase_crash_matrix -- --nocapture`.
 
-The focused verification in [run 52664410800](https://github.com/darulfikr62-droid/BLEEP-v1/actions/runs/52664410800)
+The focused verification in [run 52670881385](https://github.com/darulfikr62-droid/BLEEP-v1/actions/runs/52670881385)
 passed. Its observed recovery timings were:
 
 ```text
-before-any-vote=2.434µs
-after-first-vote=2.545µs
-after-ready-to-commit=58.185718ms
-after-commit-decision=16.468351ms
-after-first-shard-commit=16.796559ms
-after-all-shard-commits=16.624159ms
-torn-terminal-record=18.640683ms
-after-abort-decision=16.429546ms
-after-clean-commit=1.513µs
+before-any-vote=3.065µs
+after-first-vote=3.425µs
+after-ready-to-commit=62.978891ms
+after-commit-decision=15.75091ms
+after-first-shard-commit=15.821942ms
+after-all-shard-commits=15.768494ms
+torn-terminal-record=15.775535ms
+after-abort-decision=15.587697ms
+after-clean-commit=1.943µs
 ```
 
 ### What the matrix found

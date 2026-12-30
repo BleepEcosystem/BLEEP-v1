@@ -54,21 +54,6 @@ jobs:
             ${{ runner.os }}-diagnose-
             ${{ runner.os }}-
 
-      - name: Run focused 2PC crash matrix (temporary diagnostic)
-        run: |
-          set +e
-          cargo test --locked -p bleep-state --lib two_phase_crash_matrix -- --nocapture \
-            > crash-matrix.log 2>&1
-          status=$?
-          grep '2PC crash matrix recovery timings:' crash-matrix.log | while IFS= read -r line; do
-            echo "::notice title=2pc-crash-matrix::$line"
-          done
-          grep -E 'test .* FAILED|panicked at|error(\[|:)|failures:' crash-matrix.log | head -40 | while IFS= read -r line; do
-            echo "::error title=crash-matrix::$line"
-          done
-          tail -n 50 crash-matrix.log
-          exit "$status"
-
       - name: Check and lint, capturing diagnostics
         run: |
           set +e
