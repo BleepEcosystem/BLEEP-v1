@@ -1,0 +1,190 @@
+name: Devnet E2E
+
+# Multi-validator evidence for the consensus rows of the capability register.
+#
+# The job builds the node from this commit, starts a four-validator loopback
+# network, asserts agreement, kills one validator (leaving exactly the 3/4
+# quorum PBFT needs), asserts the survivors keep finalising, restarts the
+# validator, and asserts it re-syncs onto the survivors' block hash with no
+# prepare-lock conflict or unknown-block vote in its log.
+#
+# Coverage is deliberately narrower than the main CI pipeline: this job is the
+# slowest thing here (release build + a live network), so it runs for pull
+# requests that touch consensus, state, the network or the devnet scripts, for
+# every push to main, and on demand. Documentation-only changes skip it.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "crates/bleep-consensus/**"
+      - "crates/bleep-p2p/**"
+      - "crates/bleep-state/**"
+      - "crates/bleep-core/**"
+      - "src/**"
+      - "scripts/devnet/**"
+      - ".github/workflows/devnet-e2e.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: devnet-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_MIN_STACK: "33554432"
+
+jobs:
+  devnet:
+    name: Four-validator localnet (verify, chaos, report)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            libclang-dev clang llvm-dev \
+            librocksdb-dev libsnappy-dev liblz4-dev libzstd-dev \
+            protobuf-compiler libssl-dev pkg-config curl
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # pinned action
+        with:
+          toolchain: 1.98.1
+
+      - name: Cache cargo
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-devnet-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-devnet-
+
+      # The node and its key generator must sit side by side: localnet.sh looks
+      # for `bleep-validator-keygen` next to the binary it is given.
+      - name: Build the node and the key generator
+        run: cargo build --locked --release --bin bleep --bin bleep-validator-keygen
+
+      - name: Start four validators
+        run: |
+          set -o pipefail
+          scripts/devnet/localnet.sh up --validators 4 --binary target/release/bleep \
+            --base-dir "$RUNNER_TEMP/localnet" 2>&1 | tee /tmp/localnet-up.txt
+
+      - name: Verify agreement
+        run: |
+          set -o pipefail
+          scripts/devnet/localnet.sh verify --base-dir "$RUNNER_TEMP/localnet" \
+            2>&1 | tee /tmp/localnet-verify.txt
+
+      - name: Chaos — kill one validator, restart it, require re-sync
+        run: |
+          set -o pipefail
+          scripts/devnet/localnet.sh chaos --base-dir "$RUNNER_TEMP/localnet" \
+            --kill 4 --chaos-timeout 240 2>&1 | tee /tmp/localnet-chaos.txt
+
+      - name: Finality report
+        if: always()
+        run: |
+          scripts/devnet/localnet.sh report --base-dir "$RUNNER_TEMP/localnet" \
+            2>&1 | tee /tmp/localnet-report.txt || true
+
+      # Job logs and artifacts cannot be read back from where these runs are
+      # inspected, so the numbers that matter are published as annotations.
+      - name: Publish evidence summary
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+
+          base = pathlib.Path(os.environ["RUNNER_TEMP"]) / "localnet"
+
+          def notice(title, body):
+              print(f"::notice title={title}::{body}")
+
+          chaos = base / "chaos-report.json"
+          if chaos.is_file():
+              data = json.loads(chaos.read_text())
+              phases = ", ".join(
+                  f"{phase['phase']} {phase.get('seconds', 0):.1f}s" for phase in data.get("phases", [])
+              )
+              notice(
+                  "chaos",
+                  f"passed={data.get('passed')} killed=node-{data.get('killed')} "
+                  f"resync={data.get('resync_seconds')}s "
+                  f"agreement_height={(data.get('agreement') or {}).get('height')} "
+                  f"final_heights={data.get('final_heights')} "
+                  f"forbidden={data.get('log_fragments')} | {phases}",
+              )
+
+          finality = base / "finality-report.json"
+          if finality.is_file():
+              data = json.loads(finality.read_text())
+              gained = {
+                  name: node.get("heights_gained") for name, node in (data.get("nodes") or {}).items()
+              }
+              rate = [
+                  node.get("blocks_per_sec") for node in (data.get("nodes") or {}).values()
+              ]
+              notice(
+                  "finality",
+                  f"passed={data.get('passed')} sample={data.get('sample_secs')}s "
+                  f"heights_gained={gained} blocks_per_sec={rate} "
+                  f"agreed_height={data.get('agreed_height')} "
+                  f"distinct_hashes={(data.get('agreement') or {}).get('distinct')} "
+                  f"problems={data.get('problems')}",
+              )
+          PY
+
+      - name: Node logs
+        if: always()
+        run: scripts/devnet/localnet.sh logs --base-dir "$RUNNER_TEMP/localnet" || true
+
+      - name: Stop the network
+        if: always()
+        run: scripts/devnet/localnet.sh down --base-dir "$RUNNER_TEMP/localnet" || true
+
+      # Annotations are the only failure output this environment can read back
+      # (job logs and artifacts are not reachable), so every phase's output is
+      # surfaced here rather than left in a file.
+      - name: Report failure annotations
+        if: failure()
+        run: |
+          annotate() {
+            local title=$1 file=$2
+            [[ -f "$file" ]] || return 0
+            grep -E "^FAIL|^error|error:|Error:|refus|denied|not found" "$file" | head -8 | while IFS= read -r line; do
+              echo "::error title=${title}::${line}"
+            done
+            echo "::error title=${title} tail::$(tail -n 25 "$file" | sed ':a;N;$!ba;s/\n/%0A/g')"
+          }
+          annotate "localnet up" /tmp/localnet-up.txt
+          annotate "localnet verify" /tmp/localnet-verify.txt
+          annotate "localnet chaos" /tmp/localnet-chaos.txt
+          # GitHub caps error annotations per step, so two lines per node.
+          for log in "$RUNNER_TEMP"/localnet/node-*/bleep.log; do
+            [[ -f "$log" ]] || continue
+            echo "::error title=$(basename "$(dirname "$log")") log::$(grep -iE 'error|warn|refus|denied|panic' "$log" | tail -n 2 | sed ':a;N;$!ba;s/\n/%0A/g')"
+          done
+
+      - name: Upload devnet evidence
+        if: always()
+        uses: actions/upload-artifact@65462800fd760344b1a7b4382951275a0abb4808 # v4.3.3
+        with:
+          name: devnet-evidence
+          path: |
+            ${{ runner.temp }}/localnet/chaos-report.json
+            ${{ runner.temp }}/localnet/finality-report.json
+            ${{ runner.temp }}/localnet/node-*/bleep.log
+          retention-days: 14
+          if-no-files-found: warn
