@@ -35,6 +35,10 @@ RPC_BASE_PORT="${BLEEP_LOCALNET_RPC_PORT:-8545}"
 UP_TIMEOUT=180
 FRESH=0
 DRY_RUN=0
+TARGET=""                       # node index for `start` / `kill`
+KILL_TARGET=""                  # node index that `chaos` stops
+CHAOS_TIMEOUT=180
+CHAOS_REPORT=""                 # defaults to <base-dir>/chaos-report.json
 declare -a EXTRA_ENV=()
 declare -a VERIFY_EXTRA=()
 
@@ -47,6 +51,11 @@ Commands:
   down      Stop every node started by `up` (SIGTERM, then SIGKILL after a grace period)
   status    Print per-node health, height, peer count and process state
   verify    Assert liveness, peer-mesh formation and cross-node block agreement
+  chaos     Kill one validator, assert the survivors keep finalising, restart it and
+            assert it re-syncs to the survivors' tip (see chaos_localnet.py)
+  report    Write a finality report for the current run (finality_report.py)
+  start     Start one stopped node against its existing state (localnet.sh start 3)
+  kill      Stop one node without touching the others (localnet.sh kill 3)
   logs      Print a node log (default: every node, last 80 lines each)
   reset     `down`, then delete the run directory
   env       Print the environment a node would be started with (secrets included)
@@ -64,6 +73,9 @@ Options:
   --set KEY=VALUE     Extra environment variable for every node (repeatable)
   --timeout SECS      Startup wait budget for `up` (default 180)
   --min-height N      Blocks required beyond genesis before `verify` checks agreement (default 2)
+  --kill N            Validator index that `chaos` stops (default: the last validator)
+  --chaos-timeout S   Budget for one chaos phase, e.g. survivor progress or catch-up (default 180)
+  --chaos-report P    Where `chaos` writes its JSON report (default <base-dir>/chaos-report.json)
   --allow-partial-mesh  `verify` warns instead of failing when the peer mesh is incomplete
   --fresh             Delete existing state before starting
   --dry-run           Print the plan and the generated layout, start nothing
@@ -77,7 +89,7 @@ die()  { printf '[localnet] error: %s\n' "$*" >&2; exit 1; }
 
 while (($#)); do
   case "$1" in
-    up|down|status|verify|logs|reset|env) COMMAND=$1; shift ;;
+    up|down|status|verify|chaos|report|start|kill|logs|reset|env) COMMAND=$1; shift ;;
     --validators)   VALIDATORS=${2:?missing value}; shift 2 ;;
     --base-dir)     BASE_DIR=${2:?missing value}; shift 2 ;;
     --binary)       NODE_BIN=${2:?missing value}; shift 2 ;;
@@ -90,15 +102,25 @@ while (($#)); do
     --set)          EXTRA_ENV+=("${2:?missing value}"); shift 2 ;;
     --timeout)      UP_TIMEOUT=${2:?missing value}; shift 2 ;;
     --min-height)   VERIFY_EXTRA+=(--min-height "${2:?missing value}"); shift 2 ;;
+    --kill)         KILL_TARGET=${2:?missing value}; shift 2 ;;
+    --chaos-timeout) CHAOS_TIMEOUT=${2:?missing value}; shift 2 ;;
+    --chaos-report) CHAOS_REPORT=${2:?missing value}; shift 2 ;;
     --allow-partial-mesh) VERIFY_EXTRA+=(--allow-partial-mesh); shift ;;
     --fresh)        FRESH=1; shift ;;
     --dry-run)      DRY_RUN=1; shift ;;
     -h|--help)      usage; exit 0 ;;
+    [0-9]*)         TARGET=$1; shift ;;
     node-*|*)       LOG_TARGET=$1; shift ;;
   esac
 done
 
 [[ -n "$COMMAND" ]] || { usage; exit 1; }
+case "$COMMAND" in
+  start|kill)
+    [[ "$TARGET" =~ ^[0-9]+$ ]] || die "$COMMAND needs a validator index, e.g. 'localnet.sh $COMMAND 3'"
+    ((TARGET >= 1 && TARGET <= VALIDATORS)) || die "validator $TARGET is outside 1..$VALIDATORS"
+    ;;
+esac
 [[ "$VALIDATORS" =~ ^[0-9]+$ ]] || die "--validators must be a number"
 ((VALIDATORS >= 3)) || die "a private multi-validator registry needs at least 3 validators (got $VALIDATORS)"
 [[ "$STAKE" =~ ^[0-9]+$ ]] || die "--stake must be an integer number of micro-BLEEP"
@@ -215,6 +237,63 @@ cmd_env() {
   done
 }
 
+# Start one node from the persisted layout. `fresh` truncates its log and is used
+# by `up`; a restart appends a marker line so a reader can tell the two runs apart.
+start_node() {
+  local i=$1 mode=${2:-restart} logfile envfile
+  logfile=$(node_logfile "$i")
+  envfile="$(node_dir "$i")/node.env"
+  mkdir -p "$(node_dir "$i")"
+  node_env "$i" > "$envfile"
+  chmod 600 "$envfile" 2>/dev/null || true
+  if [[ "$mode" == "fresh" ]]; then
+    : > "$logfile"
+  else
+    printf '=== restart at %s ===\n' "$(date -u +%FT%TZ)" >> "$logfile"
+  fi
+  (
+    set -a
+    # shellcheck disable=SC1090
+    . "$envfile"
+    set +a
+    nohup "$NODE_BIN" >>"$logfile" 2>&1 &
+    printf '%s\n' "$!" > "$(node_pidfile "$i")"
+  )
+  log "node-$i started (pid $(cat "$(node_pidfile "$i")"), p2p $(node_p2p_port "$i"), rpc $(node_rpc_port "$i"))"
+}
+
+# Stop one node: SIGTERM, then SIGKILL after a grace period. Returns 0 whether or
+# not it was running, so callers can be idempotent.
+stop_node() {
+  local i=$1 pidfile pid waited=0
+  pidfile=$(node_pidfile "$i")
+  [[ -f "$pidfile" ]] || return 0
+  pid=$(cat "$pidfile" 2>/dev/null || true)
+  if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null || true
+    while kill -0 "$pid" 2>/dev/null && ((waited < 20)); do sleep 1; waited=$((waited + 1)); done
+    if kill -0 "$pid" 2>/dev/null; then
+      warn "node-$i did not stop within 20s; sending SIGKILL"
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+  fi
+  rm -f "$pidfile"
+  return 0
+}
+
+# Wait until one node answers /rpc/health.
+wait_node_healthy() {
+  local i=$1 budget=${2:-60} waited=0
+  while ((waited < budget)); do
+    if curl -fsS --max-time 2 "http://127.0.0.1:$(node_rpc_port "$i")/rpc/health" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
+  return 1
+}
+
 cmd_up() {
   resolve_binaries
   mkdir -p "$BASE_DIR"
@@ -299,20 +378,7 @@ cmd_up() {
 
   # 6. Start one node per validator.
   for ((i = 1; i <= VALIDATORS; i++)); do
-    local logfile envfile
-    logfile=$(node_logfile "$i")
-    envfile="$(node_dir "$i")/node.env"
-    node_env "$i" > "$envfile"
-    : > "$logfile"
-    (
-      set -a
-      # shellcheck disable=SC1090
-      . "$envfile"
-      set +a
-      nohup "$NODE_BIN" >>"$logfile" 2>&1 &
-      printf '%s\n' "$!" > "$(node_pidfile "$i")"
-    )
-    log "node-$i started (pid $(cat "$(node_pidfile "$i")"), p2p $(node_p2p_port "$i"), rpc $(node_rpc_port "$i"))"
+    start_node "$i" fresh
   done
 
   # 7. Wait for every node to answer health checks.
@@ -340,25 +406,62 @@ cmd_up() {
 
 cmd_down() {
   [[ -d "$BASE_DIR" ]] || { log "nothing to stop"; return 0; }
-  local i pid stopped=0
+  local i running=0 stopped=0
   for ((i = 1; i <= VALIDATORS; i++)); do
     local pidfile; pidfile=$(node_pidfile "$i")
-    [[ -f "$pidfile" ]] || continue
-    pid=$(cat "$pidfile" 2>/dev/null || true)
-    [[ -n "$pid" ]] || continue
-    if kill -0 "$pid" 2>/dev/null; then
-      kill -TERM "$pid" 2>/dev/null || true
-      local waited=0
-      while kill -0 "$pid" 2>/dev/null && ((waited < 20)); do sleep 1; waited=$((waited + 1)); done
-      if kill -0 "$pid" 2>/dev/null; then
-        warn "node-$i did not stop within 20s; sending SIGKILL"
-        kill -KILL "$pid" 2>/dev/null || true
-      fi
-      stopped=$((stopped + 1))
+    if [[ -f "$pidfile" ]] && kill -0 "$(cat "$pidfile" 2>/dev/null || echo 0)" 2>/dev/null; then
+      running=$((running + 1))
     fi
-    rm -f "$pidfile"
+    stop_node "$i"
   done
+  stopped=$running
   log "stopped $stopped node(s)"
+}
+
+cmd_kill() {
+  local pidfile; pidfile=$(node_pidfile "$TARGET")
+  if [[ ! -f "$pidfile" ]] || ! kill -0 "$(cat "$pidfile" 2>/dev/null || echo 0)" 2>/dev/null; then
+    die "node-$TARGET is not running"
+  fi
+  stop_node "$TARGET"
+  log "node-$TARGET stopped"
+  cmd_status
+}
+
+cmd_start() {
+  local pidfile; pidfile=$(node_pidfile "$TARGET")
+  if [[ -f "$pidfile" ]] && kill -0 "$(cat "$pidfile" 2>/dev/null || echo 0)" 2>/dev/null; then
+    die "node-$TARGET is already running (pid $(cat "$pidfile"))"
+  fi
+  start_node "$TARGET" restart
+  wait_node_healthy "$TARGET" "$UP_TIMEOUT" || {
+    cmd_status
+    die "node-$TARGET did not answer /rpc/health within ${UP_TIMEOUT}s"
+  }
+  log "node-$TARGET is healthy again"
+  cmd_status
+}
+
+cmd_chaos() {
+  [[ -f "$layout_env" ]] || die "no network in $BASE_DIR — run 'localnet.sh up' first"
+  local report=${CHAOS_REPORT:-$BASE_DIR/chaos-report.json}
+  python3 "$SCRIPT_DIR/chaos_localnet.py" \
+    --base-dir "$BASE_DIR" \
+    --validators "$VALIDATORS" \
+    --rpc-base "$RPC_BASE_PORT" \
+    --script "$SCRIPT_DIR/localnet.sh" \
+    --timeout "$CHAOS_TIMEOUT" \
+    --report "$report" \
+    ${KILL_TARGET:+--kill "$KILL_TARGET"}
+}
+
+cmd_report() {
+  [[ -f "$layout_env" ]] || die "no network in $BASE_DIR — run 'localnet.sh up' first"
+  python3 "$SCRIPT_DIR/finality_report.py" \
+    --base-dir "$BASE_DIR" \
+    --validators "$VALIDATORS" \
+    --rpc-base "$RPC_BASE_PORT" \
+    --out "${REPORT_OUT:-$BASE_DIR/finality-report.json}"
 }
 
 cmd_status() {
@@ -416,6 +519,10 @@ case "$COMMAND" in
   down)   load_layout; cmd_down ;;
   status) load_layout; cmd_status ;;
   verify) load_layout; cmd_verify ;;
+  chaos)  load_layout; resolve_binaries; cmd_chaos ;;
+  report) load_layout; cmd_report ;;
+  start)  load_layout; resolve_binaries; cmd_start ;;
+  kill)   load_layout; cmd_kill ;;
   logs)   load_layout; cmd_logs ;;
   reset)  load_layout 2>/dev/null || true; cmd_reset ;;
   env)    cmd_env ;;
