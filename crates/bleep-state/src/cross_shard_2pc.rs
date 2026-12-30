@@ -503,9 +503,7 @@ impl CoordinatorManager {
                     let known_terminal = self
                         .coordinators
                         .get(&transaction_id)
-                        .is_some_and(|coordinator| {
-                            coordinator.phase == CommitPhase::Terminal
-                        })
+                        .is_some_and(|coordinator| coordinator.phase == CommitPhase::Terminal)
                         || self.terminal_transactions.contains_key(&transaction_id);
                     if known_terminal {
                         report.terminal += 1;

@@ -91,7 +91,10 @@ impl ShardLedger {
     }
 
     fn commits_received(&self, transaction: TransactionId) -> u32 {
-        self.commits_received.get(&transaction).copied().unwrap_or(0)
+        self.commits_received
+            .get(&transaction)
+            .copied()
+            .unwrap_or(0)
     }
 }
 
@@ -300,7 +303,11 @@ impl Coordinator {
         self.manager
             .get_terminal(&id)
             .map(|state| state.status)
-            .or_else(|| self.manager.get_coordinator(&id).map(|c| c.lifecycle.status))
+            .or_else(|| {
+                self.manager
+                    .get_coordinator(&id)
+                    .map(|c| c.lifecycle.status)
+            })
     }
 
     fn phase_of(&self, id: TransactionId) -> Option<CommitPhase> {
@@ -431,7 +438,11 @@ fn run_until(crash: CrashPoint, keys: &Keys, directory: &Path, shards: &mut Shar
     }
 
     if crash == CrashPoint::AfterFirstShardCommit {
-        shards.ledgers.get_mut(&SHARDS[0]).expect("shard").apply_commit(id);
+        shards
+            .ledgers
+            .get_mut(&SHARDS[0])
+            .expect("shard")
+            .apply_commit(id);
         return coordinator;
     }
 
@@ -464,7 +475,10 @@ fn run_until(crash: CrashPoint, keys: &Keys, directory: &Path, shards: &mut Shar
 fn resume(coordinator: &mut Coordinator, shards: &mut Shards) -> Duration {
     let started = Instant::now();
     for id in coordinator.manager.active_transaction_ids() {
-        match coordinator.phase_of(id).expect("active coordinator has a phase") {
+        match coordinator
+            .phase_of(id)
+            .expect("active coordinator has a phase")
+        {
             CommitPhase::PreparingPhase => {
                 coordinator.finish_abort(shards, id, "recovered before a decision");
             }
@@ -624,7 +638,10 @@ fn the_journal_is_useless_unless_it_is_replayed() {
         manager.recover_from_disk().expect("journals replay")
     };
     assert!(report.is_clean(), "failures: {:?}", report.failures);
-    assert_eq!(report.journals, 1, "one journal per coordinated transaction");
+    assert_eq!(
+        report.journals, 1,
+        "one journal per coordinated transaction"
+    );
     assert_eq!(report.active, 1, "the transaction is still owed a COMMIT");
     assert_eq!(
         rebooted.phase_of(tx_id),
@@ -673,7 +690,10 @@ fn recovery_is_idempotent_and_keeps_terminal_transactions_terminal() {
         .recover_from_disk()
         .expect("journals replay");
     assert!(report.is_clean());
-    assert_eq!(report.active, 0, "a finished transaction cannot be active again");
+    assert_eq!(
+        report.active, 0,
+        "a finished transaction cannot be active again"
+    );
     assert_eq!(report.terminal, 1);
     assert_eq!(
         coordinator.status_of(tx_id),
