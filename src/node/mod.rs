@@ -3030,6 +3030,15 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
     let coordinators = Arc::new(Mutex::new(CoordinatorManager::new()));
     {
         let mut coordinator_guard = coordinators.lock();
+        // Install trust roots before replay: a recovered active transaction must
+        // not be mistaken for a validator-set rotation.
+        for shard_number in 0u64..10 {
+            if let Err(error) = coordinator_guard
+                .set_shard_validator_keys(ShardId(shard_number), vec![sphincs_pk.clone()])
+            {
+                warn!("shard {shard_number} validator key registration failed: {error}");
+            }
+        }
         if let Err(error) =
             coordinator_guard.set_journal_dir(Path::new(&state_dir).join("2pc-journals"))
         {
@@ -3058,13 +3067,6 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
                 "  ✅ 2PC recovery: {} journal(s) replayed, {} active, {} already terminal",
                 report.journals, report.active, report.terminal
             );
-        }
-        for shard_number in 0u64..10 {
-            if let Err(error) = coordinator_guard
-                .set_shard_validator_keys(ShardId(shard_number), vec![sphincs_pk.clone()])
-            {
-                warn!("shard {shard_number} validator key registration failed: {error}");
-            }
         }
     }
     let shard_layer = Arc::new(bleep_consensus::block_producer::ShardLayer::new(
