@@ -333,6 +333,29 @@ pub struct CoordinatorStateSnapshot {
     pub abort_reason: Option<String>,
 }
 
+/// What [`CoordinatorManager::recover_from_disk`] found when it replayed the
+/// journal directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecoveryReport {
+    /// Journal files inspected.
+    pub journals: usize,
+    /// Coordinators restored in a non-terminal phase (they still owe shards
+    /// work: a resend of COMMIT, or an abort).
+    pub active: usize,
+    /// Coordinators restored that had already reached a terminal decision.
+    pub terminal: usize,
+    /// Journals that could not be read back, one entry per failure. Non-empty
+    /// means the node must not treat recovery as complete.
+    pub failures: Vec<String>,
+}
+
+impl RecoveryReport {
+    /// True when every journal was read and replayed.
+    pub fn is_clean(&self) -> bool {
+        self.failures.is_empty()
+    }
+}
+
 /// Coordinator manager for multiple concurrent transactions
 ///
 /// SAFETY: Manages state for all in-flight 2PC transactions
@@ -385,6 +408,122 @@ impl CoordinatorManager {
     /// The journal directory, when durable coordination is enabled.
     pub fn journal_dir(&self) -> Option<&Path> {
         self.journal_dir.as_deref()
+    }
+
+    /// Replay every journal under [`Self::journal_dir`] and re-attach what it
+    /// describes.
+    ///
+    /// A coordinator keeps its decisions in memory and journals them ahead of
+    /// acting on them, so after a restart the journal is the only record that a
+    /// transaction ever existed. Without this call the file is written and never
+    /// read: the process comes back believing it coordinates nothing, and a
+    /// transaction that reached its commit decision silently stays half-applied.
+    ///
+    /// Coordinators restored in a terminal phase go straight to
+    /// `terminal_transactions`; the rest stay active so the caller can resume
+    /// them (resend COMMIT, or abort). Existing entries are left alone, so this
+    /// is safe to call on a manager that already has work in flight.
+    pub fn recover_from_disk(&mut self) -> Result<RecoveryReport, String> {
+        let Some(dir) = self.journal_dir.clone() else {
+            return Ok(RecoveryReport::default());
+        };
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(RecoveryReport::default())
+            }
+            Err(error) => {
+                return Err(format!(
+                    "Cannot read 2PC journal directory {}: {error}",
+                    dir.display()
+                ))
+            }
+        };
+
+        let mut report = RecoveryReport::default();
+        let mut paths: Vec<PathBuf> = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("Cannot list 2PC journals: {e}"))?;
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("jsonl") {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+
+        for path in paths {
+            report.journals += 1;
+            let records = match FileCoordinatorJournal::open(&path).and_then(|j| j.replay()) {
+                Ok(records) => records,
+                Err(error) => {
+                    report.failures.push(format!("{}: {error}", path.display()));
+                    continue;
+                }
+            };
+            if records.is_empty() {
+                continue;
+            }
+            let recovered = match recover_all(&records) {
+                Ok(recovered) => recovered,
+                Err(error) => {
+                    report.failures.push(format!("{}: {error}", path.display()));
+                    continue;
+                }
+            };
+            for (transaction_id, coordinator) in recovered {
+                if self.coordinators.contains_key(&transaction_id)
+                    || self.terminal_transactions.contains_key(&transaction_id)
+                {
+                    // Already known in memory: count it where it stands instead
+                    // of overwriting live state with a replayed copy.
+                    let known_terminal = self
+                        .coordinators
+                        .get(&transaction_id)
+                        .is_some_and(TwoPhaseCommitCoordinator::is_terminal)
+                        || self.terminal_transactions.contains_key(&transaction_id);
+                    if known_terminal {
+                        report.terminal += 1;
+                    } else {
+                        report.active += 1;
+                    }
+                    continue;
+                }
+                if coordinator.is_terminal() {
+                    self.terminal_transactions
+                        .insert(transaction_id, coordinator.get_state_snapshot());
+                    report.terminal += 1;
+                    continue;
+                }
+                // Re-attach the journal so resumed work keeps appending to the
+                // same file instead of starting a second history.
+                let coordinator = match FileCoordinatorJournal::open(&path) {
+                    Ok(journal) => coordinator.with_journal(Box::new(journal)),
+                    Err(error) => {
+                        report.failures.push(format!(
+                            "{}: cannot re-open for append: {error}",
+                            path.display()
+                        ));
+                        continue;
+                    }
+                };
+                self.coordinators.insert(transaction_id, coordinator);
+                report.active += 1;
+            }
+        }
+
+        if !report.is_clean() {
+            for failure in &report.failures {
+                warn!("2PC journal could not be replayed: {failure}");
+            }
+        }
+        info!(
+            "2PC recovery: {} journal(s), {} active, {} terminal, {} failure(s)",
+            report.journals,
+            report.active,
+            report.terminal,
+            report.failures.len()
+        );
+        Ok(report)
     }
 
     /// Install the active validator-key snapshot for a shard.
@@ -554,6 +693,14 @@ impl CoordinatorManager {
     /// Get count of active coordinators
     pub fn active_count(&self) -> usize {
         self.coordinators.len()
+    }
+
+    /// Ids of the coordinators still in flight (not terminal), in a stable order.
+    ///
+    /// This is what a restart has to resume: every one of these owes shards a
+    /// COMMIT or an abort.
+    pub fn active_transaction_ids(&self) -> Vec<TransactionId> {
+        self.coordinators.keys().copied().collect()
     }
 }
 
