@@ -17,6 +17,7 @@
 
 use crate::ai::anomaly_detector::{detect_state_anomalies, StateAnomaly};
 use crate::shard_manager::ShardManager;
+use crate::value::Value;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -33,14 +34,14 @@ pub struct ShardTransfer {
     /// Credited account.
     pub to: String,
     /// Amount to credit the receiver, in micro-BLEEP.
-    pub amount: u128,
+    pub amount: Value,
     /// Fee burned by this transfer, in micro-BLEEP.
-    pub fee: u128,
+    pub fee: Value,
 }
 
 impl ShardTransfer {
     /// Build a transfer with no fee.
-    pub fn new(from: impl Into<String>, to: impl Into<String>, amount: u128) -> Self {
+    pub fn new(from: impl Into<String>, to: impl Into<String>, amount: Value) -> Self {
         Self {
             from: from.into(),
             to: to.into(),
@@ -58,9 +59,9 @@ pub enum StateUpdateError {
         /// Account that could not fund the transfer.
         account: String,
         /// Balance held at the time of the transfer.
-        balance: u128,
+        balance: Value,
         /// Amount plus fee required.
-        required: u128,
+        required: Value,
     },
     /// `amount + fee` overflowed `u128`.
     AmountOverflow {
@@ -104,7 +105,7 @@ impl std::error::Error for StateUpdateError {}
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct BlockchainState {
     /// Account balances in micro-BLEEP (`u128`, matching `StateManager`).
-    pub balances: HashMap<String, u128>,
+    pub balances: HashMap<String, Value>,
     /// Smart contract and system metadata belonging to this shard.
     pub metadata: HashMap<String, String>,
     /// Merkle root over the shard's modified accounts, hex encoded.
@@ -201,7 +202,7 @@ impl BlockchainState {
     }
 
     /// **Retrieves account balance**
-    pub fn get_balance(&self, account: &str) -> u128 {
+    pub fn get_balance(&self, account: &str) -> Value {
         self.balances.get(account).copied().unwrap_or(0)
     }
 

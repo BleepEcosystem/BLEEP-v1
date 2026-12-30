@@ -16,6 +16,9 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::state_merkle::SparseMerkleTrie;
+use crate::value::{widen_wire_amount, Value};
+
+pub use crate::value::MAX_SUPPLY;
 
 #[derive(Debug, Error)]
 pub enum StateError {
@@ -63,12 +66,14 @@ const KEY_ISSUED_SUPPLY: &[u8] = b"sys:issued_supply";
 const KEY_CHAIN_ID: &[u8] = b"chain:id";
 const KEY_TIP_HASH: &[u8] = b"chain:tip_hash";
 const SNAPSHOT_MANIFEST: &str = "bleep-snapshot-manifest.json";
+/// Current RocksDB snapshot envelope version. This is independent of the
+/// per-shard `BLEEPSH1` envelope version in `shard_manager.rs`.
+const SNAPSHOT_MANIFEST_VERSION: u32 = 1;
 const SNAPSHOT_TRIE: &str = "bleep-state-trie.bin";
 const DEFAULT_SNAPSHOT_INTERVAL: u64 = 1_000;
 const DEFAULT_SNAPSHOT_RETAIN: usize = 3;
 const DEFAULT_TRANSACTION_REPLAY_WINDOW_SECS: u64 = 30;
 const MIN_SNAPSHOT_FREE_BYTES: u64 = 64 * 1024 * 1024;
-pub const MAX_SUPPLY: u128 = 200_000_000 * 100_000_000u128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiskSpace {
@@ -166,7 +171,7 @@ fn parse_positive_env(name: &str, default: u64) -> StateResult<u64> {
 /// Persisted account record.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct AccountState {
-    pub balance: u128,
+    pub balance: Value,
     pub nonce: u64,
     pub code_hash: Option<[u8; 32]>,
 }
@@ -191,6 +196,8 @@ struct SnapshotManifest {
     db_checksum: String,
 }
 
+/// Compact canonical-block transfer. Its `u64` money fields are a wire/legacy
+/// boundary and are widened with `widen_wire_amount` before ledger arithmetic.
 #[derive(Debug, Clone)]
 pub struct CanonicalTransfer {
     pub sender: String,
@@ -313,7 +320,7 @@ impl StateManager {
 
     // ── Account API ──────────────────────────────────────────────────────────
 
-    pub fn get_balance(&self, address: &str) -> u128 {
+    pub fn get_balance(&self, address: &str) -> Value {
         self.get_account(address).balance
     }
 
@@ -364,7 +371,7 @@ impl StateManager {
             let current = self.get_balance(address);
             let next = if delta >= 0 {
                 current
-                    .checked_add(delta as u128)
+                    .checked_add(delta.unsigned_abs())
                     .ok_or(StateError::Overflow)?
             } else {
                 current
@@ -376,7 +383,7 @@ impl StateManager {
 
         let next_supply = if issuance_delta >= 0 {
             self.issued_supply
-                .checked_add(issuance_delta as u128)
+                .checked_add(issuance_delta.unsigned_abs())
                 .ok_or(StateError::Overflow)?
         } else {
             self.issued_supply
@@ -671,8 +678,8 @@ impl StateManager {
                 || !self.apply_transfer_with_nonce_and_fee(
                     &transfer.sender,
                     &transfer.receiver,
-                    transfer.amount as u128,
-                    transfer.fee as u128,
+                    widen_wire_amount(transfer.amount),
+                    widen_wire_amount(transfer.fee),
                     transfer.nonce,
                 )
             {
@@ -1047,7 +1054,7 @@ impl StateManager {
                 .map_err(|e| StateError::Snapshot(e.to_string()))?;
 
             let manifest = SnapshotManifest {
-                version: 1,
+                version: SNAPSHOT_MANIFEST_VERSION,
                 chain_id,
                 block_height: self.block_height,
                 state_root: root,
@@ -1088,7 +1095,7 @@ impl StateManager {
             .map_err(|e| StateError::Snapshot(format!("cannot read snapshot manifest: {e}")))?;
         let manifest: SnapshotManifest = serde_json::from_slice(&manifest_bytes)
             .map_err(|e| StateError::Snapshot(format!("invalid snapshot manifest: {e}")))?;
-        if manifest.version != 1 {
+        if manifest.version != SNAPSHOT_MANIFEST_VERSION {
             return Err(StateError::Snapshot(format!(
                 "unsupported snapshot version {}",
                 manifest.version
@@ -1310,7 +1317,7 @@ impl StateManager {
     }
 
     /// Export account balances from persistent storage and in-memory cache.
-    pub fn export_balances(&self) -> HashMap<String, u128> {
+    pub fn export_balances(&self) -> HashMap<String, Value> {
         let mut balances = HashMap::new();
         let prefix = PREFIX_ACCOUNT;
         let iter = self.db.prefix_iterator(prefix);
@@ -2084,6 +2091,20 @@ mod tests {
         let mut manifest: SnapshotManifest =
             serde_json::from_slice(&fs::read(&manifest_path).expect("read manifest"))
                 .expect("parse manifest");
+        manifest.version = SNAPSHOT_MANIFEST_VERSION + 1;
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec(&manifest).expect("encode manifest"),
+        )
+        .expect("write manifest");
+        let error = StateManager::restore_snapshot_for_chain(
+            snapshot_path.to_str().expect("snapshot path"),
+            "snapshot-test-chain",
+        )
+        .err()
+        .expect("an unsupported manifest version must be refused");
+        assert!(error.to_string().contains("unsupported snapshot version"));
+        manifest.version = SNAPSHOT_MANIFEST_VERSION;
         manifest.block_height = 2;
         fs::write(
             &manifest_path,
