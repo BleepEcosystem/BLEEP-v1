@@ -551,6 +551,14 @@ fn exercise(crash: CrashPoint) -> Duration {
                 vec![1, 1],
                 "{crash:?}: recovery must deliver ABORT to every shard"
             );
+            // A terminal abort must survive another restart. In particular, the
+            // manager must not archive an Aborting coordinator before delivery.
+            let rebooted = Coordinator::boot(&directory, &keys);
+            assert_eq!(rebooted.status_of(tx_id), status);
+            assert!(
+                rebooted.manager.active_transaction_ids().is_empty(),
+                "{crash:?}: a delivered abort must not become active again"
+            );
         }
         Outcome::Commits => {
             assert_eq!(

@@ -575,7 +575,7 @@ impl CoordinatorManager {
             }
         }
         if self.coordinators.values().any(|coordinator| {
-            !coordinator.is_terminal()
+            coordinator.phase != CommitPhase::Terminal
                 && coordinator.transaction.involved_shards.contains(&shard_id)
         }) {
             return Err(format!(
@@ -702,7 +702,7 @@ impl CoordinatorManager {
         let to_archive: Vec<TransactionId> = self
             .coordinators
             .iter()
-            .filter(|(_, coord)| coord.is_terminal())
+            .filter(|(_, coord)| coord.phase == CommitPhase::Terminal)
             .map(|(id, _)| *id)
             .collect();
 
