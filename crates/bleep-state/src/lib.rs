@@ -51,6 +51,8 @@ mod phase4_integration_tests;
 mod proptest_sprint8;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod two_phase_crash_matrix;
 
 pub use advanced_fault_detector::AdvancedFaultDetector;
 pub use rollback_engine::RollbackEngine;
