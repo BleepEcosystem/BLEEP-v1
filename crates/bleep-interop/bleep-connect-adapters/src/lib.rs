@@ -18,6 +18,7 @@ use sha3::{Digest, Keccak256};
 use tracing::debug;
 
 use bleep_connect_crypto::sha256;
+pub use bleep_connect_types::VerifierClass;
 use bleep_connect_types::{BleepConnectError, BleepConnectResult, ChainId, InstantIntent};
 
 pub mod bitcoin;
@@ -43,8 +44,8 @@ pub use verification::{
     is_finalized, require_finalized, verify_bleep_tx_inclusion, verify_fulfill_event,
     verify_header_chain, verify_receipt_inclusion, verify_tx_inclusion, BleepBlockClaim,
     BleepCommitteeMember, BleepCommitteeSnapshot, BleepFinalityClaim, BleepFinalitySignature,
-    BleepSourceVerifier, ChainHeader, EvmBlockHeader, EvmChainConfig, EvmLog, EvmReceipt,
-    EvmSourceVerifier, FailClosedVerifier, SourceChainVerifier, TxInclusionProof,
+    BleepSourceVerifier, ChainHeader, EvmBlockHeader, EvmChainConfig, EvmCheckpoint, EvmLog,
+    EvmReceipt, EvmSourceVerifier, FailClosedVerifier, SourceChainVerifier, TxInclusionProof,
     VerificationError,
 };
 
@@ -1087,75 +1088,17 @@ mod tests {
 // SOURCE VERIFIER REGISTRY
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Which verification a chain actually gets today.
+/// Classify a chain using the shared, exhaustive support matrix.
 ///
-/// This is the single place that answers "can BLEEP verify this chain?", and it
-/// is enumerated for every [`ChainId`] so no chain can be forgotten and silently
-/// treated as verified. Only [`VerifierClass::EvmLightClient`] and
-/// [`VerifierClass::BitcoinSpv`] return real verdicts; everything else is
-/// routed to [`FailClosedVerifier`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum VerifierClass {
-    /// EVM header/Merkle-Patricia verification (`verification::EvmSourceVerifier`).
-    EvmLightClient,
-    /// Bitcoin proof-of-work SPV (`bitcoin::BitcoinSourceVerifier`), needs a
-    /// checkpoint before it can be constructed.
-    BitcoinSpv,
-    /// BLEEP finality certificates, needs the epoch committee snapshot.
-    BleepFinalityCertificates,
-    /// No verifier exists; settlement through this chain must fail.
-    FailClosed,
-}
-
-/// Classify a chain. See [`VerifierClass`].
+/// The matrix lives in `bleep-connect-types` so admission and RPC reporting
+/// cannot drift from the adapter registry's view of verification support.
 pub fn verifier_class(chain: ChainId) -> VerifierClass {
-    match chain {
-        ChainId::Ethereum
-        | ChainId::Polygon
-        | ChainId::Arbitrum
-        | ChainId::Optimism
-        | ChainId::Base
-        | ChainId::BSC
-        | ChainId::Avalanche
-        | ChainId::ZkSync => VerifierClass::EvmLightClient,
-        ChainId::Bitcoin => VerifierClass::BitcoinSpv,
-        ChainId::BLEEP => VerifierClass::BleepFinalityCertificates,
-        ChainId::Solana
-        | ChainId::Cosmos
-        | ChainId::Near
-        | ChainId::Polkadot
-        | ChainId::StarkNet
-        | ChainId::Filecoin
-        | ChainId::Celestia
-        | ChainId::Sui
-        | ChainId::Aptos
-        | ChainId::Custom(_) => VerifierClass::FailClosed,
-    }
+    chain.verifier_class()
 }
 
 /// Every chain this build knows about, in registry order.
 pub fn known_chains() -> Vec<ChainId> {
-    vec![
-        ChainId::Ethereum,
-        ChainId::Bitcoin,
-        ChainId::Solana,
-        ChainId::Polygon,
-        ChainId::Arbitrum,
-        ChainId::Optimism,
-        ChainId::Base,
-        ChainId::Avalanche,
-        ChainId::BSC,
-        ChainId::Cosmos,
-        ChainId::Near,
-        ChainId::Polkadot,
-        ChainId::ZkSync,
-        ChainId::StarkNet,
-        ChainId::Filecoin,
-        ChainId::Celestia,
-        ChainId::Sui,
-        ChainId::Aptos,
-        ChainId::BLEEP,
-    ]
+    bleep_connect_types::NAMED_CHAIN_IDS.to_vec()
 }
 
 /// The verifier a default deployment gets for `chain`.

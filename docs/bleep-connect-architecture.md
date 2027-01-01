@@ -40,10 +40,17 @@ submit ──► Authenticated ──► Verified ──► Queued ──► Exe
 `submit_intent` (escrow-verified, fail-closed without a verifier) →
 auction open → bids (only while open) → close (winner bonded,
 `ExecutionStarted`) → executor broadcasts on destination chain →
-`submit_execution_proof` gates: signature → amount/timeout → atomic
-state claim → atomic nullifier → `Settled` (record + status history
-retained). Refunds are authorized only pre-`BidAccepted` and after
-expiry — never while a destination settlement can still land.
+`submit_execution_proof` gates: canonical ID/cache consistency → signature →
+amount/timeout → atomic state claim → atomic nullifier → `Settled` (record +
+status history retained). Refunds are authorized only pre-`BidAccepted` and
+after expiry — never while a destination settlement can still land.
+
+The intent ID is the versioned SHA-256 hash of the complete stored intent
+encoding (`BLEEP-CONNECT-INTENT-V2:`), excluding only the derived cached ID.
+Snapshots and recovery validate that relationship and reject inconsistent
+pending proofs before spending a settlement nullifier. The initial durable
+snapshot container is version 1; unsupported versions fail closed rather than
+being migrated implicitly.
 
 ## Persistence (§9)
 
@@ -57,6 +64,10 @@ Storage errors propagate (§19.9) — no silent fallbacks.
 
 Existing: `/rpc/connect/intents/pending`, `/rpc/connect/intent`,
 `/rpc/connect/intent/<id>`, `/rpc/connect/intent/<id>/relay_tx`.
+The pending response retains its flat compatibility fields and adds a complete
+`intent` object plus the calculated `intent_id`; remote executors require that
+object and reject missing or mismatched IDs instead of reconstructing a
+lossy intent from flat fields.
 New: `/rpc/connect/message` (+`/queue`,`/claim`,`/ack`),
 `/rpc/connect/relayer/register|heartbeat`,
 `/rpc/connect/executor/register`, `/rpc/connect/bid`,

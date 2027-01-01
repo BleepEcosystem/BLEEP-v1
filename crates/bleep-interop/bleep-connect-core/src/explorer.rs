@@ -584,7 +584,7 @@ mod tests {
             dest_app: "fulfill".into(),
             source_chain: ChainId::BLEEP,
             dest_chain: ChainId::Ethereum,
-            source_tx_ref: format!("src-{nonce}"),
+            source_tx_ref: format!("0x{nonce:064x}"),
             sender: bleep_connect_types::UniversalAddress::new(ChainId::BLEEP, "bleep1s".into()),
             recipient: bleep_connect_types::UniversalAddress::ethereum(
                 "0x00000000000000000000000000000000000000aa",
@@ -601,7 +601,7 @@ mod tests {
 
     fn setup() -> (MessageEngine, AssetLedger, RelayerRegistry, SecurityMonitor) {
         let store: Arc<dyn ConnectStore> = Arc::new(InMemoryConnectStore::new());
-        let messages = MessageEngine::new(store.clone(), Arc::new(TestAuth));
+        let messages = MessageEngine::new(store.clone(), Arc::new(TestAuth)).unwrap();
         let reg = AssetRegistry::new();
         reg.register(CanonicalAsset {
             canonical_id: "BLEEP".into(),

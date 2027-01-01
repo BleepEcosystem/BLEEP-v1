@@ -58,8 +58,8 @@ pub enum SignatureAlgorithm {
     /// SPHINCS+-SHAKE-256f-simple (post-quantum, hash-based). The same
     /// algorithm used by BLEEP consensus validator signatures.
     SphincsPlusShake256f = 1,
-    /// Legacy Ed25519. Retained for interoperability with external chains;
-    /// not used for BLEEP-native signing.
+    /// Legacy Ed25519 wire value. Retained only so old records can be
+    /// decoded and explicitly rejected; no Ed25519 verifier is provided.
     Ed25519 = 2,
     /// ECDSA over secp256k1 (Ethereum-compatible).
     Secp256k1 = 3,
@@ -72,6 +72,16 @@ impl SignatureAlgorithm {
             2 => Ok(Self::Ed25519),
             3 => Ok(Self::Secp256k1),
             other => Err(BleepConnectError::UnsupportedSignatureAlgorithm(other)),
+        }
+    }
+
+    /// Reject algorithms for which this build has no authentication backend.
+    /// Ed25519 remains representable on the wire for legacy records, but is
+    /// not accepted for new messages or acknowledgements.
+    pub fn ensure_supported(self) -> BleepConnectResult<()> {
+        match self {
+            Self::Ed25519 => Err(BleepConnectError::UnsupportedSignatureAlgorithm(self as u8)),
+            Self::SphincsPlusShake256f | Self::Secp256k1 => Ok(()),
         }
     }
 }
@@ -223,6 +233,32 @@ impl ConnectMessage {
         hasher.finalize().into()
     }
 
+    /// Decode the source transaction reference as the 32-byte hash committed
+    /// by the message. Keeping this as bytes (rather than comparing display
+    /// strings) makes hex case and `0x` spelling irrelevant at verification.
+    pub fn source_tx_hash(&self) -> BleepConnectResult<[u8; 32]> {
+        let encoded = self
+            .source_tx_ref
+            .strip_prefix("0x")
+            .or_else(|| self.source_tx_ref.strip_prefix("0X"))
+            .ok_or_else(|| {
+                BleepConnectError::InternalError(
+                    "source_tx_ref must be a 0x-prefixed 32-byte hash".into(),
+                )
+            })?;
+        if encoded.len() != 64 {
+            return Err(BleepConnectError::InternalError(
+                "source_tx_ref must contain exactly 64 hexadecimal digits".into(),
+            ));
+        }
+        let decoded = hex::decode(encoded).map_err(|_| {
+            BleepConnectError::InternalError("source_tx_ref is not valid hexadecimal".into())
+        })?;
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&decoded);
+        Ok(hash)
+    }
+
     /// Structural validation that does not require cryptographic
     /// verification. Engines must run this before attempting signature
     /// verification (§10 DoS resistance).
@@ -231,6 +267,12 @@ impl ConnectMessage {
             return Err(BleepConnectError::UnsupportedProtocolVersion(
                 self.protocol_version,
             ));
+        }
+        self.source_chain.ensure_supported()?;
+        self.dest_chain.ensure_supported()?;
+        self.source_tx_hash()?;
+        if let Some(auth) = &self.auth {
+            auth.algorithm.ensure_supported()?;
         }
         if self.source_chain == self.dest_chain {
             return Err(BleepConnectError::InternalError(
@@ -275,6 +317,7 @@ impl ConnectMessage {
             .auth
             .as_ref()
             .ok_or(BleepConnectError::SignatureVerificationFailed)?;
+        auth.algorithm.ensure_supported()?;
         if auth.signature.is_empty() {
             return Err(BleepConnectError::SignatureVerificationFailed);
         }
@@ -356,6 +399,7 @@ impl MessageAck {
                 self.protocol_version,
             ));
         }
+        self.auth.algorithm.ensure_supported()?;
         if self.auth.signature.is_empty() {
             return Err(BleepConnectError::SignatureVerificationFailed);
         }
@@ -384,7 +428,7 @@ mod tests {
             dest_app: "bleep-fulfill-v1".into(),
             source_chain: ChainId::BLEEP,
             dest_chain: ChainId::Ethereum,
-            source_tx_ref: "0xabc123".into(),
+            source_tx_ref: format!("0x{}", "ab".repeat(32)),
             sender: UniversalAddress::new(ChainId::BLEEP, "bleep1sender".into()),
             recipient: UniversalAddress::ethereum("0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
             payload: b"hello-sepolia".to_vec(),
@@ -457,6 +501,13 @@ mod tests {
         let mut m = sample_message();
         m.source_app = "  ".into();
         assert!(m.validate(now).is_err());
+
+        let mut m = sample_message();
+        m.source_tx_ref = "0xabc123".into();
+        assert!(m.validate(now).is_err());
+        let mut m = sample_message();
+        m.source_tx_ref = format!("0x{}", "zz".repeat(32));
+        assert!(m.validate(now).is_err());
     }
 
     #[test]
@@ -516,6 +567,20 @@ mod tests {
         assert!(matches!(
             SignatureAlgorithm::from_byte(77),
             Err(BleepConnectError::UnsupportedSignatureAlgorithm(77))
+        ));
+    }
+
+    #[test]
+    fn ed25519_is_rejected_at_admission_and_authentication() {
+        let mut message = sample_message();
+        message.auth.as_mut().unwrap().algorithm = SignatureAlgorithm::Ed25519;
+        assert!(matches!(
+            message.validate(1_700_000_000),
+            Err(BleepConnectError::UnsupportedSignatureAlgorithm(2))
+        ));
+        assert!(matches!(
+            message.verify_auth(&|_, _, _, _| true),
+            Err(BleepConnectError::UnsupportedSignatureAlgorithm(2))
         ));
     }
 }

@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use serde::{de::DeserializeOwned, Serialize};
 
@@ -33,10 +33,45 @@ pub mod collections {
     pub const GOVERNANCE_PROPOSALS: &str = "governance_proposals";
     pub const GOVERNANCE_AUDIT: &str = "governance_audit";
     pub const SECURITY_EVENTS: &str = "security_events";
+    /// One versioned, atomically replaced Layer-4 snapshot.
+    pub const LAYER4_STATE: &str = "layer4_state";
 }
 
 fn db_err(context: &str, e: impl std::fmt::Display) -> BleepConnectError {
     BleepConnectError::DatabaseError(format!("{context}: {e}"))
+}
+
+/// One durable key-value mutation. Batches are used when several records
+/// must become visible together (for example, a relayer profile and its
+/// claim lease).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectStoreOperation {
+    Put {
+        collection: String,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    },
+    Delete {
+        collection: String,
+        key: Vec<u8>,
+    },
+}
+
+impl ConnectStoreOperation {
+    pub fn put(collection: &str, key: &[u8], value: &[u8]) -> Self {
+        Self::Put {
+            collection: collection.to_string(),
+            key: key.to_vec(),
+            value: value.to_vec(),
+        }
+    }
+
+    pub fn delete(collection: &str, key: &[u8]) -> Self {
+        Self::Delete {
+            collection: collection.to_string(),
+            key: key.to_vec(),
+        }
+    }
 }
 
 /// Key-value persistence seam for all Connect engines.
@@ -46,6 +81,11 @@ pub trait ConnectStore: Send + Sync {
     fn put(&self, collection: &str, key: &[u8], value: &[u8]) -> BleepConnectResult<()>;
     fn get(&self, collection: &str, key: &[u8]) -> BleepConnectResult<Option<Vec<u8>>>;
     fn delete(&self, collection: &str, key: &[u8]) -> BleepConnectResult<()>;
+    /// Apply several mutations as one durable batch. This method is required
+    /// deliberately: a fallback implemented as separate `put`/`delete` calls
+    /// would make a crash or injected error expose a partially applied relay
+    /// profile, claim, nonce, or message transition.
+    fn write_batch(&self, operations: Vec<ConnectStoreOperation>) -> BleepConnectResult<()>;
     /// All `(key, value)` pairs in `collection` whose key starts with
     /// `prefix` (empty prefix = whole collection), in key order.
     fn scan_prefix(
@@ -53,6 +93,33 @@ pub trait ConnectStore: Send + Sync {
         collection: &str,
         prefix: &[u8],
     ) -> BleepConnectResult<Vec<(Vec<u8>, Vec<u8>)>>;
+}
+
+/// Adapts the shared Connect store to Layer 4's opaque snapshot interface.
+/// The snapshot is a single key, so its replacement is one synchronous
+/// RocksDB write rather than a sequence of partially visible records.
+pub struct ConnectLayer4StateStore {
+    store: Arc<dyn ConnectStore>,
+}
+
+impl ConnectLayer4StateStore {
+    pub fn new(store: Arc<dyn ConnectStore>) -> Self {
+        Self { store }
+    }
+}
+
+impl bleep_connect_layer4_instant::Layer4StateStore for ConnectLayer4StateStore {
+    fn load(&self) -> BleepConnectResult<Option<Vec<u8>>> {
+        self.store.get(collections::LAYER4_STATE, b"snapshot")
+    }
+
+    fn save(&self, snapshot: &[u8]) -> BleepConnectResult<()> {
+        self.store.write_batch(vec![ConnectStoreOperation::put(
+            collections::LAYER4_STATE,
+            b"snapshot",
+            snapshot,
+        )])
+    }
 }
 
 /// Volatile in-memory store (unit tests, ephemeral devnets).
@@ -99,6 +166,28 @@ impl ConnectStore for InMemoryConnectStore {
             .write()
             .map_err(|_| db_err("in-memory store lock poisoned", "delete"))?;
         guard.remove(&Self::composite(collection, key));
+        Ok(())
+    }
+
+    fn write_batch(&self, operations: Vec<ConnectStoreOperation>) -> BleepConnectResult<()> {
+        let mut guard = self
+            .data
+            .write()
+            .map_err(|_| db_err("in-memory store lock poisoned", "write_batch"))?;
+        for operation in operations {
+            match operation {
+                ConnectStoreOperation::Put {
+                    collection,
+                    key,
+                    value,
+                } => {
+                    guard.insert(Self::composite(&collection, &key), value);
+                }
+                ConnectStoreOperation::Delete { collection, key } => {
+                    guard.remove(&Self::composite(&collection, &key));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -168,6 +257,27 @@ impl ConnectStore for RocksDbConnectStore {
         self.db
             .delete_opt(Self::composite(collection, key), &write_opts)
             .map_err(|e| db_err("rocksdb delete", e))
+    }
+
+    fn write_batch(&self, operations: Vec<ConnectStoreOperation>) -> BleepConnectResult<()> {
+        let mut batch = rocksdb::WriteBatch::default();
+        for operation in operations {
+            match operation {
+                ConnectStoreOperation::Put {
+                    collection,
+                    key,
+                    value,
+                } => batch.put(Self::composite(&collection, &key), value),
+                ConnectStoreOperation::Delete { collection, key } => {
+                    batch.delete(Self::composite(&collection, &key))
+                }
+            }
+        }
+        let mut write_opts = rocksdb::WriteOptions::default();
+        write_opts.set_sync(true);
+        self.db
+            .write_opt(batch, &write_opts)
+            .map_err(|e| db_err("rocksdb write_batch", e))
     }
 
     fn scan_prefix(

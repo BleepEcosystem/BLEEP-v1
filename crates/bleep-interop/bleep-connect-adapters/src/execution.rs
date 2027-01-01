@@ -564,9 +564,41 @@ mod tests {
                 while !stop_clone.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
-                            let mut buf = [0u8; 8192];
-                            let n = stream.read(&mut buf).unwrap_or(0);
-                            let request = String::from_utf8_lossy(&buf[..n]).to_string();
+                            // A request body is not guaranteed to arrive in
+                            // the same TCP read as its headers. Wait for the
+                            // declared Content-Length instead of accidentally
+                            // mocking a null result under parallel tests.
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut buf = Vec::new();
+                            let mut chunk = [0u8; 8192];
+                            loop {
+                                let n = match stream.read(&mut chunk) {
+                                    Ok(0) => break,
+                                    Ok(n) => n,
+                                    Err(_) => break,
+                                };
+                                buf.extend_from_slice(&chunk[..n]);
+                                if let Some(header_end) = buf
+                                    .windows(4)
+                                    .position(|window| window == b"\r\n\r\n")
+                                    .map(|position| position + 4)
+                                {
+                                    let headers = String::from_utf8_lossy(&buf[..header_end]);
+                                    let content_length = headers.lines().find_map(|line| {
+                                        let (name, value) = line.split_once(':')?;
+                                        name.eq_ignore_ascii_case("content-length")
+                                            .then(|| value.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    });
+                                    if content_length
+                                        .map(|length| buf.len() >= header_end + length)
+                                        .unwrap_or(true)
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            let request = String::from_utf8_lossy(&buf).to_string();
                             let body =
                                 mock_response(&request, &status, &head, corrupt_hash, &sends_clone);
                             let header = format!(

@@ -49,9 +49,7 @@ use tracing::{debug, error, info, warn};
 use bleep_interop::adapters::{EvmDestinationExecutor, EvmExecutorConfig, PrivateKeySigner};
 use bleep_interop::crypto::ClassicalKeyPair;
 use bleep_interop::executor::{ExecutionStrategy, ExecutorNode, RiskTolerance};
-use bleep_interop::types::{
-    AssetId, AssetType, ChainId, ExecutorTier, InstantIntent, UniversalAddress,
-};
+use bleep_interop::types::{ChainId, ExecutorTier, InstantIntent, UniversalAddress};
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 const DEFAULT_CAPITAL_BLEEP: u128 = 10_000_000; // 0.1 BLEEP
@@ -404,7 +402,8 @@ async fn wait_for_win(
         rpc_base.trim_end_matches('/'),
         hex::encode(intent.intent_id)
     );
-    let pub_prefix = &pub_hex[..16.min(pub_hex.len())];
+    let expected_id = hex::encode(intent.intent_id);
+    let expected_executor = format!("{}:{}", ChainId::BLEEP.canonical_name(), pub_hex);
     let deadline = std::time::Instant::now() + Duration::from_secs(300);
     loop {
         let now_secs = std::time::SystemTime::now()
@@ -421,17 +420,19 @@ async fn wait_for_win(
         if let Ok(resp) = req.send().await {
             if resp.status().is_success() {
                 if let Ok(v) = resp.json::<serde_json::Value>().await {
+                    if v["intent_id"].as_str() != Some(expected_id.as_str()) {
+                        warn!("ignoring auction status for a different intent ID");
+                        return false;
+                    }
                     let status = v["status"].as_str().unwrap_or("");
-                    if status == "ExecutionStarted" || status == "BidAccepted" {
+                    if status == "ExecutionStarted" {
                         let executor = v["detail"]["executor"].as_str().unwrap_or("");
-                        if executor.contains(pub_prefix) {
-                            return true;
-                        }
-                        // Awarded to someone else — stop waiting.
-                        if status == "ExecutionStarted" {
-                            return false;
-                        }
-                    } else if matches!(
+                        return executor == expected_executor.as_str();
+                    }
+                    // BidAccepted is a transient auction-closing state. The
+                    // settlement gate requires ExecutionStarted, so never
+                    // execute merely because this state was observed.
+                    if matches!(
                         status,
                         "Settled" | "Failed" | "Expired" | "Refunded" | "ExecutionCompleted"
                     ) {
@@ -452,74 +453,111 @@ struct PendingIntentsResp {
     intents: Vec<serde_json::Value>,
 }
 
-/// Amounts arrive as decimal strings from the pending endpoint (u128
-/// does not fit JSON numbers safely); fall back to numbers for older
-/// payloads.
-fn parse_u128_value(v: &serde_json::Value) -> u128 {
-    if let Some(s) = v.as_str() {
-        s.parse().unwrap_or(0)
-    } else if let Some(n) = v.as_u64() {
-        n as u128
-    } else {
-        0
-    }
-}
-
 fn build_intent(raw: &serde_json::Value) -> Result<InstantIntent, Box<dyn std::error::Error>> {
-    let id_hex = raw["intent_id"].as_str().unwrap_or("00");
-    let id_bytes = hex::decode(id_hex).unwrap_or_default();
-    let mut id = [0u8; 32];
-    let n = id_bytes.len().min(32);
-    id[..n].copy_from_slice(&id_bytes[..n]);
-
-    let src = parse_chain(raw["source_chain"].as_str().unwrap_or("bleep"));
-    let dst = parse_chain(raw["dest_chain"].as_str().unwrap_or("ethereum"));
-
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-
-    Ok(InstantIntent {
-        intent_id: id,
-        created_at: raw["created_at"].as_u64().unwrap_or(now),
-        expires_at: raw["expires_at"].as_u64().unwrap_or(now + 300),
-        source_chain: src,
-        dest_chain: dst,
-        source_asset: AssetId {
-            chain: src,
-            contract_address: None,
-            token_id: None,
-            asset_type: AssetType::Native,
-        },
-        dest_asset: AssetId {
-            chain: dst,
-            contract_address: None,
-            token_id: None,
-            asset_type: AssetType::Native,
-        },
-        source_amount: parse_u128_value(&raw["source_amount"]),
-        min_dest_amount: parse_u128_value(&raw["min_dest_amount"]),
-        sender: UniversalAddress::new(
-            src,
-            raw["sender_address"].as_str().unwrap_or("").to_string(),
-        ),
-        recipient: UniversalAddress::new(
-            dst,
-            raw["recipient_address"].as_str().unwrap_or("").to_string(),
-        ),
-        max_solver_reward_bps: raw["max_solver_reward_bps"]
-            .as_u64()
-            .map(|v| v as u16)
-            .unwrap_or(50),
-        slippage_tolerance_bps: 100,
-        nonce: raw["nonce"].as_u64().unwrap_or(0),
-        signature: vec![],
-        escrow_tx_hash: String::new(),
-        escrow_proof: vec![],
-    })
+    // The flat compatibility fields are not a complete intent encoding: they
+    // omit assets, slippage, the user signature, and escrow evidence. Never
+    // fill those fields with defaults and then execute the reconstructed
+    // transfer. Older nodes must be upgraded before remote execution.
+    let complete = raw
+        .get("intent")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "pending intent response has no complete canonical intent object",
+            )
+        })?;
+    let intent = serde_json::from_value::<InstantIntent>(complete.clone())?;
+    let calculated = intent.calculate_id();
+    let expected_id = hex::encode(calculated);
+    if intent.intent_id != calculated {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "pending intent cached ID does not match its canonical ID",
+        )
+        .into());
+    }
+    if raw["intent_id"].as_str() != Some(expected_id.as_str()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "pending intent response ID does not match its complete intent",
+        )
+        .into());
+    }
+    Ok(intent)
 }
 
-fn parse_chain(s: &str) -> ChainId {
-    ChainId::from_name(s).unwrap_or(ChainId::BLEEP)
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bleep_interop::types::AssetId;
+
+    fn complete_intent() -> InstantIntent {
+        let mut intent = InstantIntent {
+            intent_id: [0; 32],
+            created_at: 100,
+            expires_at: 400,
+            source_chain: ChainId::BLEEP,
+            dest_chain: ChainId::Ethereum,
+            source_asset: AssetId::native(ChainId::BLEEP),
+            dest_asset: AssetId::native(ChainId::Ethereum),
+            source_amount: u128::MAX,
+            min_dest_amount: u128::MAX - 1,
+            sender: UniversalAddress::new(ChainId::BLEEP, "sender".into()),
+            recipient: UniversalAddress::new(
+                ChainId::Ethereum,
+                "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into(),
+            ),
+            max_solver_reward_bps: 50,
+            slippage_tolerance_bps: 100,
+            nonce: 7,
+            signature: vec![1, 2, 3],
+            escrow_tx_hash: "0xescrow".into(),
+            escrow_proof: vec![4, 5, 6],
+        };
+        intent.intent_id = intent.calculate_id();
+        intent
+    }
+
+    fn response(intent: &InstantIntent) -> serde_json::Value {
+        serde_json::json!({
+            "intent_id": hex::encode(intent.calculate_id()),
+            "intent": intent,
+        })
+    }
+
+    #[test]
+    fn pending_intent_requires_the_complete_canonical_object() {
+        let intent = complete_intent();
+        let decoded = build_intent(&response(&intent)).unwrap();
+        assert_eq!(decoded.intent_id, intent.intent_id);
+        assert_eq!(decoded.source_amount, u128::MAX);
+        assert_eq!(decoded.min_dest_amount, u128::MAX - 1);
+        assert_eq!(decoded.source_asset, intent.source_asset);
+        assert_eq!(decoded.signature, intent.signature);
+        assert_eq!(decoded.escrow_proof, intent.escrow_proof);
+
+        let flat_only = serde_json::json!({
+            "intent_id": hex::encode(intent.intent_id),
+            "source_chain": "bleep",
+            "dest_chain": "ethereum",
+            "source_amount": "1000",
+            "min_dest_amount": "950",
+        });
+        assert!(build_intent(&flat_only).is_err());
+    }
+
+    #[test]
+    fn pending_intent_rejects_cached_or_response_id_mismatch() {
+        let intent = complete_intent();
+        let mut cached_mismatch = response(&intent);
+        let mut wrong_cached_id = intent.intent_id;
+        wrong_cached_id[0] ^= 1;
+        cached_mismatch["intent"]["intent_id"] = serde_json::json!(wrong_cached_id);
+        assert!(build_intent(&cached_mismatch).is_err());
+
+        let mut response_mismatch = response(&intent);
+        response_mismatch["intent_id"] = serde_json::json!(hex::encode(wrong_cached_id));
+        assert!(build_intent(&response_mismatch).is_err());
+    }
 }

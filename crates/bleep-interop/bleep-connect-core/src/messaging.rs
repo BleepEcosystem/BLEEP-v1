@@ -26,7 +26,7 @@ use bleep_connect_types::{
     MessageStatus, SignatureAlgorithm, StateCheckpoint, UniversalAddress,
 };
 
-use crate::store::{collections, decode_value, encode_value, ConnectStore};
+use crate::store::{collections, decode_value, encode_value, ConnectStore, ConnectStoreOperation};
 
 /// Verifies message/ack signatures for a given algorithm + signer.
 /// Implementations must return `false` for anything they cannot verify
@@ -144,31 +144,62 @@ pub struct MessageEngine {
     records: RwLock<HashMap<[u8; 32], MessageRecord>>,
 }
 
+/// Holds the message write lock while a coordinated relayer/message claim is
+/// prepared and committed. The snapshot is not visible to other threads until
+/// [`Self::set_record`] is called after the durable batch succeeds.
+pub(crate) struct MessageRecordUpdate<'a> {
+    guard: std::sync::RwLockWriteGuard<'a, HashMap<[u8; 32], MessageRecord>>,
+    id: [u8; 32],
+    record: MessageRecord,
+}
+
+impl MessageRecordUpdate<'_> {
+    pub(crate) fn record(&self) -> &MessageRecord {
+        &self.record
+    }
+
+    pub(crate) fn set_record(&mut self, record: MessageRecord) {
+        self.guard.insert(self.id, record);
+    }
+}
+
 impl MessageEngine {
-    pub fn new(store: Arc<dyn ConnectStore>, auth: Arc<dyn MessageAuthVerifier>) -> Self {
+    pub fn new(
+        store: Arc<dyn ConnectStore>,
+        auth: Arc<dyn MessageAuthVerifier>,
+    ) -> BleepConnectResult<Self> {
         let engine = Self {
             store,
             auth,
             records: RwLock::new(HashMap::new()),
         };
-        engine.load_all();
-        engine
+        engine.load_all()?;
+        Ok(engine)
     }
 
-    fn load_all(&self) {
-        if let Ok(pairs) = self.store.scan_prefix(collections::MESSAGES, &[]) {
-            if let Ok(mut map) = self.records.write() {
-                for (key, value) in pairs {
-                    if let Ok(record) = decode_value::<MessageRecord>(&value) {
-                        if key.len() == 32 {
-                            let mut id = [0u8; 32];
-                            id.copy_from_slice(&key);
-                            map.insert(id, record);
-                        }
-                    }
-                }
+    fn load_all(&self) -> BleepConnectResult<()> {
+        let pairs = self.store.scan_prefix(collections::MESSAGES, &[])?;
+        let mut map = self
+            .records
+            .write()
+            .map_err(|_| BleepConnectError::InternalError("message engine lock poisoned".into()))?;
+        for (key, value) in pairs {
+            if key.len() != 32 {
+                return Err(BleepConnectError::SerializationError(
+                    "message record key is not 32 bytes".into(),
+                ));
             }
+            let record = decode_value::<MessageRecord>(&value)?;
+            let mut id = [0u8; 32];
+            id.copy_from_slice(&key);
+            if record.id() != id {
+                return Err(BleepConnectError::SerializationError(format!(
+                    "message record key does not match its committed message id"
+                )));
+            }
+            map.insert(id, record);
         }
+        Ok(())
     }
 
     fn persist(&self, record: &MessageRecord) -> BleepConnectResult<()> {
@@ -189,6 +220,39 @@ impl MessageEngine {
         Ok(())
     }
 
+    /// Lock one message for a coordinated update without changing the live
+    /// record. The caller must persist the candidate before calling
+    /// `set_record`; dropping this guard therefore cannot commit a partial
+    /// in-memory transition.
+    pub(crate) fn lock_record_for_update(
+        &self,
+        id: &[u8; 32],
+    ) -> BleepConnectResult<MessageRecordUpdate<'_>> {
+        let guard = self
+            .records
+            .write()
+            .map_err(|_| BleepConnectError::InternalError("message engine lock poisoned".into()))?;
+        let record = guard
+            .get(id)
+            .cloned()
+            .ok_or_else(|| BleepConnectError::InternalError("unknown message id".into()))?;
+        Ok(MessageRecordUpdate {
+            guard,
+            id: *id,
+            record,
+        })
+    }
+
+    /// Write a coordinated batch through the same store used by message
+    /// transitions. The relayer registry uses this store as well when the
+    /// orchestrator constructs both engines.
+    pub(crate) fn write_batch(
+        &self,
+        operations: Vec<ConnectStoreOperation>,
+    ) -> BleepConnectResult<()> {
+        self.store.write_batch(operations)
+    }
+
     fn with_record<T>(
         &self,
         id: &[u8; 32],
@@ -201,9 +265,13 @@ impl MessageEngine {
         let record = map
             .get_mut(id)
             .ok_or_else(|| BleepConnectError::InternalError("unknown message id".into()))?;
-        let result = f(record)?;
-        // Write-through persistence before reporting success (§9).
-        self.persist(record)?;
+        // Mutate a candidate, not the live record. If validation or the
+        // durable write fails, the in-memory state remains exactly as it
+        // was instead of acknowledging a transition that was not saved.
+        let mut candidate = record.clone();
+        let result = f(&mut candidate)?;
+        self.persist(&candidate)?;
+        *record = candidate;
         Ok(result)
     }
 
@@ -216,16 +284,18 @@ impl MessageEngine {
 
         let id = message.calculate_id();
         let nkey = nonce_key(&message);
-        {
-            let map = self.records.read().map_err(|_| {
-                BleepConnectError::InternalError("message engine lock poisoned".into())
-            })?;
-            if map.contains_key(&id) {
-                return Err(BleepConnectError::ReplayDetected(format!(
-                    "message {} already submitted",
-                    hex::encode(id)
-                )));
-            }
+        // Keep the write lock across the replay check and the atomic
+        // message+nonce batch. Otherwise two concurrent submissions can
+        // both pass the check and overwrite one another's nonce record.
+        let mut map = self
+            .records
+            .write()
+            .map_err(|_| BleepConnectError::InternalError("message engine lock poisoned".into()))?;
+        if map.contains_key(&id) {
+            return Err(BleepConnectError::ReplayDetected(format!(
+                "message {} already submitted",
+                hex::encode(id)
+            )));
         }
         if self
             .store
@@ -248,12 +318,12 @@ impl MessageEngine {
             ack: None,
             checkpoint: None,
         };
-        self.persist(&record)?;
-        self.store.put(collections::MESSAGE_NONCES, &nkey, &id)?;
-        self.records
-            .write()
-            .map_err(|_| BleepConnectError::InternalError("message engine lock poisoned".into()))?
-            .insert(id, record);
+        let encoded_record = encode_value(&record)?;
+        self.store.write_batch(vec![
+            ConnectStoreOperation::put(collections::MESSAGES, &id, &encoded_record),
+            ConnectStoreOperation::put(collections::MESSAGE_NONCES, &nkey, &id),
+        ])?;
+        map.insert(id, record);
         Ok(id)
     }
 
@@ -271,11 +341,11 @@ impl MessageEngine {
     /// Mark source evidence verified (§5 gate). Called by the
     /// orchestrator only after [`SourceChainVerifier`] accepted the
     /// inclusion proof for this message's source transaction.
-    pub fn mark_verified(&self, id: &[u8; 32], now: u64) -> BleepConnectResult<()> {
+    pub(crate) fn mark_verified(&self, id: &[u8; 32], now: u64) -> BleepConnectResult<()> {
         self.with_record(id, |r| self.transition(r, MessageStatus::Verified, now))
     }
 
-    pub fn queue(&self, id: &[u8; 32], now: u64) -> BleepConnectResult<()> {
+    pub(crate) fn queue(&self, id: &[u8; 32], now: u64) -> BleepConnectResult<()> {
         self.with_record(id, |r| self.transition(r, MessageStatus::Queued, now))
     }
 
@@ -283,19 +353,67 @@ impl MessageEngine {
     /// `Queued → Executing`; concurrent claims for the same message
     /// fail. (Cross-process safety ultimately also rests on the
     /// destination settlement nullifiers.)
-    pub fn claim(&self, id: &[u8; 32], relayer_id: &str, now: u64) -> BleepConnectResult<()> {
-        self.with_record(id, |r| {
-            if let Some(existing) = &r.claimed_by {
-                if existing != relayer_id {
-                    return Err(BleepConnectError::ReplayDetected(format!(
-                        "message already claimed by {existing}"
-                    )));
-                }
+    pub(crate) fn claim(
+        &self,
+        id: &[u8; 32],
+        relayer_id: &str,
+        now: u64,
+    ) -> BleepConnectResult<()> {
+        self.with_record(id, |r| Self::apply_claim(r, relayer_id, now))
+    }
+
+    /// Pure message-side claim transition used by the atomic coordinator. It
+    /// never writes the store itself; the coordinator commits the candidate
+    /// and the relayer records in one batch.
+    pub(crate) fn apply_claim(
+        record: &mut MessageRecord,
+        relayer_id: &str,
+        now: u64,
+    ) -> BleepConnectResult<()> {
+        if let Some(existing) = &record.claimed_by {
+            if existing == relayer_id && record.status == MessageStatus::Executing {
+                // Idempotent retry of the same claim; do not attempt an
+                // illegal Executing → Executing state transition.
+                return Ok(());
             }
-            self.transition(r, MessageStatus::Executing, now)?;
-            r.claimed_by = Some(relayer_id.to_string());
-            Ok(())
-        })
+            if existing != relayer_id {
+                return Err(BleepConnectError::ReplayDetected(format!(
+                    "message already claimed by {existing}"
+                )));
+            }
+        }
+        if record.status == MessageStatus::Executing && record.claimed_by.is_none() {
+            // Recovery from an interrupted claim write: the registry has
+            // already authorised this claimant through the orchestrator.
+            record.claimed_by = Some(relayer_id.to_string());
+            record.updated_at = now;
+            return Ok(());
+        }
+        message_transition(record.status, MessageStatus::Executing)?;
+        record.status = MessageStatus::Executing;
+        record.updated_at = now;
+        record.claimed_by = Some(relayer_id.to_string());
+        Ok(())
+    }
+
+    /// Pure lease-takeover transition for the atomic claim coordinator.
+    pub(crate) fn apply_claim_takeover(
+        record: &mut MessageRecord,
+        relayer_id: &str,
+        now: u64,
+    ) -> BleepConnectResult<()> {
+        if record.status != MessageStatus::Executing {
+            return Err(BleepConnectError::InvalidStateTransition {
+                from: record.status.name().to_string(),
+                to: MessageStatus::Executing.name().to_string(),
+            });
+        }
+        if record.claimed_by.as_deref() == Some(relayer_id) {
+            return Ok(());
+        }
+        record.claimed_by = Some(relayer_id.to_string());
+        record.updated_at = now;
+        Ok(())
     }
 
     /// Execute a claimed message through a real destination executor
@@ -422,15 +540,23 @@ impl MessageEngine {
         id: &[u8; 32],
         checkpoint: StateCheckpoint,
     ) -> BleepConnectResult<()> {
-        self.store.put(
-            collections::MESSAGE_CHECKPOINTS,
-            id,
-            &encode_value(&checkpoint)?,
-        )?;
-        self.with_record(id, |r| {
-            r.checkpoint = Some(checkpoint);
-            Ok(())
-        })
+        let mut map = self
+            .records
+            .write()
+            .map_err(|_| BleepConnectError::InternalError("message engine lock poisoned".into()))?;
+        let record = map
+            .get_mut(id)
+            .ok_or_else(|| BleepConnectError::InternalError("unknown message id".into()))?;
+        let mut candidate = record.clone();
+        candidate.checkpoint = Some(checkpoint.clone());
+        let encoded_record = encode_value(&candidate)?;
+        let encoded_checkpoint = encode_value(&checkpoint)?;
+        self.store.write_batch(vec![
+            ConnectStoreOperation::put(collections::MESSAGES, id, &encoded_record),
+            ConnectStoreOperation::put(collections::MESSAGE_CHECKPOINTS, id, &encoded_checkpoint),
+        ])?;
+        *record = candidate;
+        Ok(())
     }
 
     /// Reorganization handling (§9): if the source chain's current
@@ -493,6 +619,59 @@ mod tests {
     use super::*;
     use crate::store::InMemoryConnectStore;
     use bleep_connect_types::{ExecutionCondition, MessageAuth, SignatureAlgorithm};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A store whose batch commit can be refused deterministically. Single
+    /// key operations still delegate so setup and reads remain realistic.
+    struct FaultInjectingStore {
+        inner: InMemoryConnectStore,
+        fail_batches: AtomicBool,
+    }
+
+    impl FaultInjectingStore {
+        fn new() -> Self {
+            Self {
+                inner: InMemoryConnectStore::new(),
+                fail_batches: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl ConnectStore for FaultInjectingStore {
+        fn put(&self, collection: &str, key: &[u8], value: &[u8]) -> BleepConnectResult<()> {
+            if self.fail_batches.load(Ordering::SeqCst) {
+                return Err(BleepConnectError::DatabaseError(
+                    "injected write failure".into(),
+                ));
+            }
+            self.inner.put(collection, key, value)
+        }
+
+        fn get(&self, collection: &str, key: &[u8]) -> BleepConnectResult<Option<Vec<u8>>> {
+            self.inner.get(collection, key)
+        }
+
+        fn delete(&self, collection: &str, key: &[u8]) -> BleepConnectResult<()> {
+            self.inner.delete(collection, key)
+        }
+
+        fn write_batch(&self, operations: Vec<ConnectStoreOperation>) -> BleepConnectResult<()> {
+            if self.fail_batches.load(Ordering::SeqCst) {
+                return Err(BleepConnectError::DatabaseError(
+                    "injected batch failure".into(),
+                ));
+            }
+            self.inner.write_batch(operations)
+        }
+
+        fn scan_prefix(
+            &self,
+            collection: &str,
+            prefix: &[u8],
+        ) -> BleepConnectResult<Vec<(Vec<u8>, Vec<u8>)>> {
+            self.inner.scan_prefix(collection, prefix)
+        }
+    }
 
     /// Test verifier: accepts signature == sha256(signing_bytes) tagged
     /// with the signer address bytes. Clearly a test double.
@@ -533,7 +712,7 @@ mod tests {
             dest_app: "fulfill".into(),
             source_chain: ChainId::BLEEP,
             dest_chain: ChainId::Ethereum,
-            source_tx_ref: "0xsource".into(),
+            source_tx_ref: format!("0x{}", "11".repeat(32)),
             sender: UniversalAddress::new(ChainId::BLEEP, "bleep1sender".into()),
             recipient: UniversalAddress::ethereum("0x00000000000000000000000000000000000000aa"),
             payload: b"payload".to_vec(),
@@ -547,7 +726,7 @@ mod tests {
     }
 
     fn engine() -> MessageEngine {
-        MessageEngine::new(Arc::new(InMemoryConnectStore::new()), Arc::new(TestAuth))
+        MessageEngine::new(Arc::new(InMemoryConnectStore::new()), Arc::new(TestAuth)).unwrap()
     }
 
     struct StubExecutor;
@@ -740,13 +919,146 @@ mod tests {
         let store: Arc<dyn ConnectStore> = Arc::new(InMemoryConnectStore::new());
         let now = 1_700_000_000;
         let id = {
-            let e = MessageEngine::new(store.clone(), Arc::new(TestAuth));
+            let e = MessageEngine::new(store.clone(), Arc::new(TestAuth)).unwrap();
             e.submit(sample_message(1), now).unwrap()
         };
-        let e2 = MessageEngine::new(store, Arc::new(TestAuth));
+        let e2 = MessageEngine::new(store, Arc::new(TestAuth)).unwrap();
         let rec = e2.get(&id).expect("message must reload from store");
         assert_eq!(rec.status, MessageStatus::Authenticated);
         // Nonce replay protection also survives restart.
         assert!(e2.submit(sample_message(1), now).is_err());
+    }
+
+    #[test]
+    fn failed_batch_leaves_message_nonce_and_transition_untouched() {
+        let store = Arc::new(FaultInjectingStore::new());
+        let engine = MessageEngine::new(store.clone(), Arc::new(TestAuth)).unwrap();
+        let now = 1_700_000_000;
+        store.fail_batches.store(true, Ordering::SeqCst);
+        assert!(engine.submit(sample_message(1), now).is_err());
+        assert!(engine.list().is_empty());
+        assert!(store
+            .inner
+            .scan_prefix(collections::MESSAGES, &[])
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .inner
+            .scan_prefix(collections::MESSAGE_NONCES, &[])
+            .unwrap()
+            .is_empty());
+
+        store.fail_batches.store(false, Ordering::SeqCst);
+        let id = engine.submit(sample_message(1), now).unwrap();
+        store.fail_batches.store(true, Ordering::SeqCst);
+        assert!(engine.mark_verified(&id, now + 1).is_err());
+        assert_eq!(
+            engine.get(&id).unwrap().status,
+            MessageStatus::Authenticated
+        );
+        let durable: MessageRecord = decode_value(
+            &store
+                .inner
+                .get(collections::MESSAGES, &id)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(durable.status, MessageStatus::Authenticated);
+    }
+
+    #[test]
+    fn coordinated_claim_batch_is_atomic_and_reloads_both_sides() {
+        use crate::relayers::{ClaimOutcome, RelayerRegistry, DEFAULT_MIN_RELAYER_BOND};
+
+        let store = Arc::new(FaultInjectingStore::new());
+        let engine = MessageEngine::new(store.clone(), Arc::new(TestAuth)).unwrap();
+        let registry = RelayerRegistry::new(store.clone());
+        registry
+            .register(
+                "r1",
+                "operator",
+                UniversalAddress::new(ChainId::BLEEP, "bleep1relayer".into()),
+                DEFAULT_MIN_RELAYER_BOND,
+                100,
+            )
+            .unwrap();
+        let now = 1_700_000_000;
+        let id = engine.submit(sample_message(91), now).unwrap();
+        engine.mark_verified(&id, now).unwrap();
+        engine.queue(&id, now).unwrap();
+
+        store.fail_batches.store(true, Ordering::SeqCst);
+        let error = registry
+            .claim_message_coordinated(&engine, id, "r1", 10, now + 1, |record, outcome| {
+                assert_eq!(outcome, ClaimOutcome::Claimed);
+                MessageEngine::apply_claim(record, "r1", now + 1)
+            })
+            .unwrap_err();
+        assert!(matches!(error, BleepConnectError::DatabaseError(_)));
+        assert_eq!(engine.get(&id).unwrap().status, MessageStatus::Queued);
+        assert_eq!(engine.get(&id).unwrap().claimed_by, None);
+        assert_eq!(registry.get("r1").unwrap().assigned, 0);
+        assert!(registry.claim_record(&id).is_none());
+        let durable: MessageRecord = decode_value(
+            &store
+                .inner
+                .get(collections::MESSAGES, &id)
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(durable.status, MessageStatus::Queued);
+        assert!(store
+            .inner
+            .get(collections::RELAYER_CLAIMS, &id)
+            .unwrap()
+            .is_none());
+
+        store.fail_batches.store(false, Ordering::SeqCst);
+        registry
+            .claim_message_coordinated(&engine, id, "r1", 10, now + 2, |record, outcome| {
+                assert_eq!(outcome, ClaimOutcome::Claimed);
+                MessageEngine::apply_claim(record, "r1", now + 2)
+            })
+            .unwrap();
+        let reloaded_engine = MessageEngine::new(store.clone(), Arc::new(TestAuth)).unwrap();
+        let reloaded_registry = RelayerRegistry::new(store.clone());
+        reloaded_registry.load_persisted().unwrap();
+        assert_eq!(
+            reloaded_engine.get(&id).unwrap().status,
+            MessageStatus::Executing
+        );
+        assert_eq!(
+            reloaded_engine.get(&id).unwrap().claimed_by.as_deref(),
+            Some("r1")
+        );
+        assert_eq!(reloaded_registry.claimed_by(&id).as_deref(), Some("r1"));
+        assert_eq!(reloaded_registry.get("r1").unwrap().assigned, 1);
+    }
+
+    #[test]
+    fn concurrent_submissions_have_one_replay_winner() {
+        let engine = Arc::new(
+            MessageEngine::new(Arc::new(InMemoryConnectStore::new()), Arc::new(TestAuth)).unwrap(),
+        );
+        let now = 1_700_000_000;
+        let mut workers = Vec::new();
+        for _ in 0..8 {
+            let engine = engine.clone();
+            workers.push(std::thread::spawn(move || {
+                engine.submit(sample_message(7), now)
+            }));
+        }
+        let results: Vec<_> = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert!(results
+            .iter()
+            .filter(|result| result.is_err())
+            .all(|result| matches!(result, Err(BleepConnectError::ReplayDetected(_)))));
+        assert_eq!(engine.list().len(), 1);
     }
 }

@@ -225,6 +225,11 @@ impl CrossChainIntent {
                 self.protocol_version,
             ));
         }
+        self.source_chain.ensure_supported()?;
+        self.dest_chain.ensure_supported()?;
+        if let Some(auth) = &self.auth {
+            auth.algorithm.ensure_supported()?;
+        }
         if self.source_chain == self.dest_chain {
             return Err(BleepConnectError::InternalError(
                 "intent source and destination chains must differ".into(),
@@ -288,6 +293,7 @@ impl CrossChainIntent {
             .auth
             .as_ref()
             .ok_or(BleepConnectError::SignatureVerificationFailed)?;
+        auth.algorithm.ensure_supported()?;
         if auth.signature.is_empty() || auth.signer != self.sender {
             return Err(BleepConnectError::SignatureVerificationFailed);
         }
@@ -344,29 +350,36 @@ impl CrossChainIntent {
                 dest_asset,
                 source_amount,
                 min_dest_amount,
-            } => Some(InstantIntent {
-                intent_id: self.calculate_id(),
-                created_at,
-                expires_at: self.expires_at,
-                source_chain: self.source_chain,
-                dest_chain: self.dest_chain,
-                source_asset: source_asset.clone(),
-                dest_asset: dest_asset.clone(),
-                source_amount: *source_amount,
-                min_dest_amount: *min_dest_amount,
-                sender: self.sender.clone(),
-                recipient: self.recipient.clone(),
-                max_solver_reward_bps: self.max_solver_reward_bps,
-                slippage_tolerance_bps: 0,
-                nonce: self.nonce,
-                signature: self
-                    .auth
-                    .as_ref()
-                    .map(|a| a.signature.clone())
-                    .unwrap_or_default(),
-                escrow_tx_hash: self.escrow_tx_hash.clone(),
-                escrow_proof: self.escrow_proof.clone(),
-            }),
+            } => {
+                let mut instant = InstantIntent {
+                    // This field is a derived cache, not the generalized
+                    // intent's ID. Populate it with the Layer-4 canonical ID
+                    // so serialization and snapshot validation agree.
+                    intent_id: [0u8; 32],
+                    created_at,
+                    expires_at: self.expires_at,
+                    source_chain: self.source_chain,
+                    dest_chain: self.dest_chain,
+                    source_asset: source_asset.clone(),
+                    dest_asset: dest_asset.clone(),
+                    source_amount: *source_amount,
+                    min_dest_amount: *min_dest_amount,
+                    sender: self.sender.clone(),
+                    recipient: self.recipient.clone(),
+                    max_solver_reward_bps: self.max_solver_reward_bps,
+                    slippage_tolerance_bps: 0,
+                    nonce: self.nonce,
+                    signature: self
+                        .auth
+                        .as_ref()
+                        .map(|a| a.signature.clone())
+                        .unwrap_or_default(),
+                    escrow_tx_hash: self.escrow_tx_hash.clone(),
+                    escrow_proof: self.escrow_proof.clone(),
+                };
+                instant.intent_id = instant.calculate_id();
+                Some(instant)
+            }
             _ => None,
         }
     }
@@ -449,6 +462,8 @@ mod tests {
         assert_eq!(instant.source_amount, 1_000_000_000);
         assert_eq!(instant.min_dest_amount, 950_000_000);
         assert_eq!(instant.escrow_tx_hash, "0xescrow");
+        assert_eq!(instant.intent_id, instant.calculate_id());
+        assert!(instant.validate_canonical_id().is_ok());
 
         let back = CrossChainIntent::from_instant_intent(&instant);
         assert_eq!(back.transfer_value(), Some(1_000_000_000));
@@ -517,8 +532,9 @@ mod tests {
 
     #[test]
     fn to_message_carries_min_amount_condition() {
-        let msg = transfer_intent().to_message("0xsrc".into());
-        assert_eq!(msg.source_tx_ref, "0xsrc");
+        let source_tx_ref = format!("0x{}", "33".repeat(32));
+        let msg = transfer_intent().to_message(source_tx_ref.clone());
+        assert_eq!(msg.source_tx_ref, source_tx_ref);
         assert!(msg.conditions.iter().any(|c| matches!(
             c,
             ExecutionCondition::MinAmount {
