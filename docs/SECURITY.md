@@ -25,11 +25,30 @@ must not be relied upon.
 
 ## 2. Chains without a verifier fail closed
 
-Chains with no implemented native verifier (e.g. Solana, Bitcoin,
-Cosmos today) are registered as explicit fail-closed verifiers:
-every source-evidence check rejects. There is no path that treats a
-relayer's assertion, a locally generated ID, or an RPC response as
-source truth without inclusion + finality evidence.
+EVM chains use their implemented header/MPT/finality verifier, Bitcoin uses
+its SPV verifier, and BLEEP requires an explicitly pinned committee. Solana,
+Cosmos, Near, Polkadot, StarkNet, Filecoin, Celestia, Sui, Aptos, and
+`Custom(_)` remain explicitly fail-closed in this build. There is no path
+that treats a relayer's assertion, a locally generated ID, or an RPC response
+as source truth without the applicable inclusion and finality evidence.
+Legacy Ed25519 authentication is rejected rather than silently treated as a
+supported chain verifier.
+
+## 2a. Canonical intent identity and remote execution
+
+`InstantIntent::calculate_id` hashes the versioned
+`BLEEP-CONNECT-INTENT-V2:` encoding of every stored intent field except the
+derived `intent_id` cache. Length-prefixed variable fields and explicit chain
+tags prevent concatenation and named/custom-chain ambiguities. Submission,
+durable restore, bidding, execution, and settlement validate the cached ID
+against that calculation.
+
+`/rpc/connect/intents/pending` returns both the calculated ID and the complete
+`intent` object. Remote executors reject flat-only legacy responses and any
+cached/response ID mismatch; they do not fill omitted assets, signatures, or
+escrow evidence with defaults. The explicit `ExecutionProof` signature
+preimage remains `sha256(intent_id || dest_tx_hash ||
+delivered_amount_be)` and is a separate wire format from the intent ID.
 
 ## 3. Escrow verification (Layer 4)
 
@@ -94,24 +113,33 @@ and persisted across restarts.
 
 ## 9. Known limitations (honest list)
 
-1. Verified in GitHub Actions (`.github/workflows/verify-connect.yml`,
-   pinned toolchain 1.98.1): `cargo check` of the touched crates,
-   the executor binary, and `cargo test` for bleep-connect-types,
-   -adapters, -layer3-zkproof, -layer4-instant, -executor, -core,
-   -commitment-chain, -layer2-fullnode and bleep-interop all pass.
-   The local sandbox cannot install Rust, so CI is the compiler of
-   record. Workspace-wide tests outside these crates are not run.
+1. Focused local tests were run with the available offline Rust toolchain;
+   they are not a claim that the full workspace passed. The RPC library suite
+   passed 48/48 with `RUST_MIN_STACK=16777216`; its default-stack run aborts
+   in `dapp_token_cannot_mint_rotate_or_register_operators` with a stack
+   overflow. The same abort was reproduced with `arbitrary_precision`
+   disabled, so this is a separate test-runtime limitation, not evidence of a
+   JSON-precision regression. CI remains the compiler/test record for a clean
+   checkout, and no workspace-wide or production-readiness certification is
+   made here.
 2. BleepFulfill v2 requires compilation and Sepolia testnet
    verification with Foundry before deployment.
-3. Non-EVM source verification (Solana/Bitcoin/Cosmos/…) is
-   fail-closed placeholder, not implemented light clients.
+3. Source verification is implemented only for the EVM matrix, Bitcoin SPV,
+   and explicitly pinned BLEEP committees. Solana/Cosmos/Near/Polkadot/
+   StarkNet/Filecoin/Celestia/Sui/Aptos and custom chains remain fail-closed;
+   no live foreign-chain conformance run is claimed.
 4. Layer-3 batch `aggregated_proof` field is unused; batches anchor
    via the commitment chain.
 5. Cross-process deployments must share the nullifier/settlement
    backend; the in-memory defaults are single-process.
 6. Independent security audit outstanding (required before production).
-7. BLEEP block Merkle inclusion (`verify_bleep_tx_inclusion`) checks
-   path depth against `tx_count` but does not bind `tx_count` to the
-   root. Callers must source `tx_count` from a committed header field;
-   a prover-supplied count can alias duplicate-padded leaves (5 vs 6
-   leaves share depth 3). Tracked as a required follow-up.
+7. BLEEP transaction inclusion and signature-availability commitments are
+   distinct formats. The signature-commitment verifier binds the ordered
+   domain-separated leaves and `tx_count`, and rejects canonical empty padding
+   leaves so duplicate-last/count aliases cannot bypass that binding. The
+   transaction Merkle format is not reused as a signature commitment.
+8. Layer-4 durable snapshots use the new version-1 canonical container in this
+   change set. Unsupported versions and snapshots whose intent IDs, cached IDs,
+   status references, or pending proofs are inconsistent are refused; opaque
+   old snapshots are not migrated or guessed. The committed base had no
+   Layer-4 snapshot format to migrate.

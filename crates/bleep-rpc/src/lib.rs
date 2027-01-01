@@ -18,6 +18,7 @@
 //! - `GET  /rpc/oracle/price/{asset}`      — latest aggregated oracle price
 //! - `POST /rpc/oracle/operator/register` — register a SPHINCS+ oracle public key
 //! - `POST /rpc/oracle/update`             — submit a signed oracle price update
+//! - `GET  /rpc/connect/chains`            — per-chain verification support matrix
 //! - `GET  /rpc/connect/intents/pending`   — pending Layer 4 intents
 //! - `POST /rpc/connect/intent`            — submit a new Layer 4 instant intent
 //! - `GET  /rpc/connect/intent/{id}`       — intent status
@@ -1559,6 +1560,7 @@ fn rpc_core_routes(
         .or(oracle_price(Arc::clone(&state_inner)))
         .or(oracle_operator_register(Arc::clone(&state_inner)))
         .or(oracle_update(Arc::clone(&state_inner)))
+        .or(connect_chain_support(Arc::clone(&state_inner)))
         .or(connect_intents_pending(Arc::clone(&state_inner)))
         .or(connect_submit_intent(Arc::clone(&state_inner)))
         .or(connect_intent_status(Arc::clone(&state_inner)))
@@ -1571,6 +1573,7 @@ fn rpc_core_routes(
         .or(blescan_reconciliation(Arc::clone(&state_inner)))
         .or(blescan_security_events(Arc::clone(&state_inner)))
         .or(connect_submit_message(Arc::clone(&state_inner)))
+        .or(connect_verify_message(Arc::clone(&state_inner)))
         .or(connect_message_queue(Arc::clone(&state_inner)))
         .or(connect_message_claim(Arc::clone(&state_inner)))
         .or(connect_message_ack(Arc::clone(&state_inner)))
@@ -3667,6 +3670,108 @@ fn oracle_operator_register(
         )
 }
 
+// ── GET /rpc/connect/chains ─────────────────────────────────────────────────
+// Explicit per-chain verification support matrix. `supported` describes the
+// implementation coverage; `verifiable` additionally requires a configured,
+// non-fail-closed verifier (for example a Bitcoin checkpoint).
+#[derive(Serialize)]
+struct ChainSupportEntry {
+    chain: String,
+    chain_id: u32,
+    verifier: String,
+    supported: bool,
+    configured: bool,
+    verifiable: bool,
+    reason: String,
+}
+
+fn connect_chain_support(
+    state: Arc<RpcState>,
+) -> impl Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone {
+    warp::path!("rpc" / "connect" / "chains")
+        .and(warp::get())
+        .and(with_arc_state(state))
+        .map(|st: Arc<RpcState>| match &st.connect_orchestrator {
+            Some(orc) => {
+                let verifiable = orc.verification.verifiable_chains();
+                let chains: Vec<ChainSupportEntry> =
+                    bleep_interop::adapters::known_chains()
+                        .into_iter()
+                        .map(|chain| {
+                            let class = chain.verifier_class();
+                            let verifier = orc.verification.verifier(chain);
+                            let configured = verifier
+                                .as_ref()
+                                .map(|verifier| {
+                                    verifier.is_configured() && !verifier.is_fail_closed()
+                                })
+                                .unwrap_or(false);
+                            let supported = chain.is_supported();
+                            let reason = if !supported {
+                                "no real verifier; admission rejects with UnsupportedChain"
+                                    .to_string()
+                            } else if configured {
+                                "real verifier configured".to_string()
+                            } else {
+                                match class {
+                                    bleep_interop::types::VerifierClass::BitcoinSpv => {
+                                        "requires operator-supplied Bitcoin sync and trusted-head checkpoints"
+                                            .to_string()
+                                    }
+                                    bleep_interop::types::VerifierClass::BleepFinalityCertificates => {
+                                        "requires the pinned epoch committee snapshot".to_string()
+                                    }
+                                    bleep_interop::types::VerifierClass::EvmLightClient => {
+                                        "requires operator-supplied EVM sync and finalized checkpoints"
+                                            .to_string()
+                                    }
+                                    bleep_interop::types::VerifierClass::FailClosed => {
+                                        "unsupported".to_string()
+                                    }
+                                }
+                            };
+                            ChainSupportEntry {
+                                chain: chain.canonical_name().to_string(),
+                                chain_id: chain.to_u32(),
+                                verifier: class.name().to_string(),
+                                supported,
+                                configured,
+                                verifiable: verifiable.contains(&chain),
+                                reason,
+                            }
+                        })
+                        .collect();
+                connect_ok(&serde_json::json!({
+                    "chains": chains,
+                    "custom_chain_ids": "all Custom(u32) IDs are unsupported and rejected with UnsupportedChain"
+                }))
+            }
+            None => connect_missing_orchestrator(),
+        })
+}
+
+fn pending_intent_json(intent: &bleep_interop::types::InstantIntent) -> serde_json::Value {
+    let canonical_id = hex::encode(intent.calculate_id());
+    serde_json::json!({
+        "intent_id": canonical_id,
+        // Existing clients use the flat fields below. Remote executors also
+        // require the complete object: reconstructing an intent from only
+        // these fields would omit assets, slippage, signature, and escrow
+        // evidence and therefore produce a different canonical ID.
+        "intent": intent,
+        "source_chain": intent.source_chain.canonical_name().to_string(),
+        "dest_chain": intent.dest_chain.canonical_name().to_string(),
+        "source_amount": intent.source_amount.to_string(),
+        "min_dest_amount": intent.min_dest_amount.to_string(),
+        "sender_address": intent.sender.address.clone(),
+        "recipient_address": intent.recipient.address.clone(),
+        "max_solver_reward_bps": intent.max_solver_reward_bps,
+        "expires_at": intent.expires_at,
+        "created_at": intent.created_at,
+        "nonce": intent.nonce,
+    })
+}
+
 // ── GET /rpc/connect/intents/pending ──────────────────────────────────────────
 // Returns the list of pending Layer 4 intents from the live intent pool.
 fn connect_intents_pending(
@@ -3682,21 +3787,7 @@ fn connect_intents_pending(
                     let intents: Vec<serde_json::Value> = ids
                         .iter()
                         .filter_map(|id| orc.get_pending_intent(id))
-                        .map(|intent| {
-                            serde_json::json!({
-                                "intent_id": hex::encode(intent.intent_id),
-                                "source_chain": intent.source_chain.canonical_name(),
-                                "dest_chain": intent.dest_chain.canonical_name(),
-                                "source_amount": intent.source_amount.to_string(),
-                                "min_dest_amount": intent.min_dest_amount.to_string(),
-                                "sender_address": intent.sender.address,
-                                "recipient_address": intent.recipient.address,
-                                "max_solver_reward_bps": intent.max_solver_reward_bps,
-                                "expires_at": intent.expires_at,
-                                "created_at": intent.created_at,
-                                "nonce": intent.nonce,
-                            })
-                        })
+                        .map(|intent| pending_intent_json(&intent))
                         .collect();
                     let count = intents.len();
                     warp::reply::with_status(
@@ -3838,10 +3929,17 @@ fn connect_submit_intent(
                             )
                             .into_response(),
                         ),
-                        Err(error) => Ok(reject(
-                            &format!("EscrowVerificationFailed: {error}"),
-                            bad_request,
-                        )),
+                        Err(error) => {
+                            let message = match &error {
+                                bleep_interop::types::BleepConnectError::UnsupportedChain(
+                                    chain,
+                                ) => {
+                                    format!("UnsupportedChain({}): {error}", chain.canonical_name())
+                                }
+                                _ => format!("EscrowVerificationFailed: {error}"),
+                            };
+                            Ok(reject(&message, connect_error_status(&error)))
+                        }
                     },
                     None => Ok(reject(
                         "ConnectOrchestratorUnavailable",
@@ -4030,16 +4128,28 @@ fn connect_missing_orchestrator() -> Box<dyn warp::Reply + Send> {
     )
 }
 
+fn connect_error_status(e: &bleep_interop::types::BleepConnectError) -> warp::http::StatusCode {
+    use bleep_interop::types::BleepConnectError as E;
+    match e {
+        E::ReplayDetected(_) => warp::http::StatusCode::CONFLICT,
+        E::MessageExpired(_)
+        | E::IntentExpired(_)
+        | E::InvalidStateTransition { .. }
+        | E::UnsupportedChain(_) => warp::http::StatusCode::BAD_REQUEST,
+        _ => warp::http::StatusCode::BAD_REQUEST,
+    }
+}
+
 fn connect_engine_err(e: bleep_interop::types::BleepConnectError) -> Box<dyn warp::Reply + Send> {
     use bleep_interop::types::BleepConnectError as E;
-    let status = match &e {
-        E::ReplayDetected(_) => warp::http::StatusCode::CONFLICT,
-        E::MessageExpired(_) | E::InvalidStateTransition { .. } => {
-            warp::http::StatusCode::BAD_REQUEST
+    let status = connect_error_status(&e);
+    let message = match &e {
+        E::UnsupportedChain(chain) => {
+            format!("UnsupportedChain({}): {e}", chain.canonical_name())
         }
-        _ => warp::http::StatusCode::BAD_REQUEST,
+        _ => format!("{e}"),
     };
-    connect_err(format!("{e}"), status)
+    connect_err(message, status)
 }
 
 fn parse_connect_id(id_hex: &str) -> Result<[u8; 32], Box<dyn warp::Reply + Send>> {
@@ -4075,15 +4185,21 @@ fn parse_signature_algorithm(
     name: &str,
 ) -> Result<bleep_interop::types::SignatureAlgorithm, Box<dyn warp::Reply + Send>> {
     use bleep_interop::types::SignatureAlgorithm as A;
-    match name {
-        "sphincs+" | "sphincs_plus" | "sphincsplusshake256f" => Ok(A::SphincsPlusShake256f),
-        "secp256k1" => Ok(A::Secp256k1),
-        "ed25519" => Ok(A::Ed25519),
-        other => Err(connect_err(
-            format!("Unsupported signature_algorithm '{other}'"),
-            warp::http::StatusCode::BAD_REQUEST,
-        )),
-    }
+    let algorithm = match name {
+        "sphincs+" | "sphincs_plus" | "sphincsplusshake256f" => A::SphincsPlusShake256f,
+        "secp256k1" => A::Secp256k1,
+        // Keep the legacy name recognizable, but reject it at admission:
+        // this build has no Ed25519 authentication backend.
+        "ed25519" => A::Ed25519,
+        other => {
+            return Err(connect_err(
+                format!("Unsupported signature_algorithm '{other}'"),
+                warp::http::StatusCode::BAD_REQUEST,
+            ))
+        }
+    };
+    algorithm.ensure_supported().map_err(connect_engine_err)?;
+    Ok(algorithm)
 }
 
 fn parse_message_status(name: &str) -> Option<bleep_interop::types::MessageStatus> {
@@ -4474,6 +4590,43 @@ fn connect_submit_message(
         )
 }
 
+// ── POST /rpc/connect/message/<id>/verify ────────────────────────────────────
+/// Submit source-chain inclusion evidence. The orchestrator binds the proof's
+/// transaction identifier to the message before dispatching to the configured
+/// chain verifier; only then does the state machine permit `Verified`.
+fn connect_verify_message(
+    state: Arc<RpcState>,
+) -> impl Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone {
+    warp::path!("rpc" / "connect" / "message" / String / "verify")
+        .and(warp::post())
+        .and(limited_json_body::<bleep_interop::adapters::TxInclusionProof>())
+        .and(auth_filter_with_permission(
+            Arc::clone(&state),
+            Some(Permission::SubmitTransaction),
+        ))
+        .and(with_arc_state(state))
+        .and_then(
+            |id_hex: String,
+             proof: bleep_interop::adapters::TxInclusionProof,
+             _claims: SessionClaims,
+             st: Arc<RpcState>| async move {
+                Ok::<_, std::convert::Infallible>(match &st.connect_orchestrator {
+                    Some(orc) => match parse_connect_id(&id_hex) {
+                        Ok(id) => match orc.verify_message_source(&id, &proof).await {
+                            Ok(()) => connect_ok(&serde_json::json!({
+                                "message_id": id_hex,
+                                "status": "verified",
+                            })),
+                            Err(e) => connect_engine_err(e),
+                        },
+                        Err(reply) => reply,
+                    },
+                    None => connect_missing_orchestrator(),
+                })
+            },
+        )
+}
+
 // ── POST /rpc/connect/message/<id>/queue ──────────────────────────────────────
 fn connect_message_queue(
     state: Arc<RpcState>,
@@ -4489,7 +4642,7 @@ fn connect_message_queue(
             |id_hex: String, _claims: SessionClaims, st: Arc<RpcState>| async move {
                 Ok::<_, std::convert::Infallible>(match &st.connect_orchestrator {
                     Some(orc) => match parse_connect_id(&id_hex) {
-                        Ok(id) => match orc.messages.queue(&id, connect_now()) {
+                        Ok(id) => match orc.queue_message(&id) {
                             Ok(()) => connect_ok(&serde_json::json!({
                                 "message_id": id_hex, "status": "queued",
                             })),
@@ -4533,20 +4686,16 @@ fn connect_message_claim(
                     Some(orc) => match parse_connect_id(&id_hex) {
                         Ok(id) => {
                             let now = connect_now();
-                            match orc.relayers.claim_message(id, &req.relayer_id, now) {
-                                Ok(()) => match orc.messages.claim(&id, &req.relayer_id, now) {
-                                    Ok(()) => {
-                                        connect_ok(&serde_json::json!({
-                                            "message_id": id_hex,
-                                            "relayer_id": req.relayer_id,
-                                            "status": "executing",
-                                        }))
-                                    }
-                                    Err(e) => {
-                                        let _ = orc.relayers.release_claim(&id);
-                                        connect_engine_err(e)
-                                    }
-                                },
+                            match orc.claim_message(id, &req.relayer_id, now) {
+                                Ok(_) => {
+                                    let lease = orc.relayers.claim_record(&id);
+                                    connect_ok(&serde_json::json!({
+                                        "message_id": id_hex,
+                                        "relayer_id": req.relayer_id,
+                                        "status": "executing",
+                                        "lease_expires_at": lease.map(|claim| claim.lease_expires_at),
+                                    }))
+                                }
                                 Err(e) => connect_engine_err(e),
                             }
                         }
@@ -4677,6 +4826,7 @@ fn connect_relayer_register(
                     Some(orc) => {
                         let parsed: Result<_, Box<dyn warp::Reply + Send>> = (|| {
                             let chain = parse_connect_chain(&req.chain)?;
+                            chain.ensure_supported().map_err(connect_engine_err)?;
                             let bond_amount: u128 = req.bond_amount.parse().map_err(|_| {
                                 connect_err(
                                     "bond_amount is not a valid u128 decimal string",
@@ -4794,49 +4944,70 @@ fn connect_executor_register(
                 use bleep_interop::types::{ExecutorProfile, UniversalAddress};
                 Ok::<_, std::convert::Infallible>(match &st.connect_orchestrator {
                     Some(orc) => {
-                        let parsed: Result<ExecutorProfile, Box<dyn warp::Reply + Send>> = (|| {
+                        let parsed: Result<
+                            (ExecutorProfile, Vec<u8>),
+                            Box<dyn warp::Reply + Send>,
+                        > = (|| {
                             let chain = parse_connect_chain(&req.chain)?;
-                            Ok(ExecutorProfile {
-                                address: UniversalAddress::new(chain, req.address.clone()),
-                                tier: parse_executor_tier(&req.tier)?,
-                                reputation_score: 1.0,
-                                total_executions: 0,
-                                successful_executions: 0,
-                                failed_executions: 0,
-                                total_volume: 0,
-                                average_execution_time_ms: 0,
-                                uptime_percentage: 100.0,
-                                total_staked: parse_u128_field(&req.total_staked, "total_staked")?,
-                                available_liquidity: parse_u128_field(
-                                    &req.available_liquidity,
-                                    "available_liquidity",
-                                )?,
-                                registered_at: connect_now(),
-                                last_execution_at: 0,
-                            })
-                        })(
-                        );
+                            chain.ensure_supported().map_err(connect_engine_err)?;
+                            let public_key = hex::decode(
+                                req.address.trim().trim_start_matches("0x"),
+                            )
+                            .map_err(|_| {
+                                connect_err(
+                                    "executor address must be a hex-encoded signing public key",
+                                    warp::http::StatusCode::BAD_REQUEST,
+                                )
+                            })?;
+                            if public_key.is_empty() {
+                                return Err(connect_err(
+                                    "executor signing public key must not be empty",
+                                    warp::http::StatusCode::BAD_REQUEST,
+                                ));
+                            }
+                            Ok((
+                                ExecutorProfile {
+                                    address: UniversalAddress::new(chain, req.address.clone()),
+                                    tier: parse_executor_tier(&req.tier)?,
+                                    reputation_score: 1.0,
+                                    total_executions: 0,
+                                    successful_executions: 0,
+                                    failed_executions: 0,
+                                    total_volume: 0,
+                                    average_execution_time_ms: 0,
+                                    uptime_percentage: 100.0,
+                                    total_staked: parse_u128_field(
+                                        &req.total_staked,
+                                        "total_staked",
+                                    )?,
+                                    available_liquidity: parse_u128_field(
+                                        &req.available_liquidity,
+                                        "available_liquidity",
+                                    )?,
+                                    registered_at: connect_now(),
+                                    last_execution_at: 0,
+                                },
+                                public_key,
+                            ))
+                        })();
                         match parsed {
-                            Ok(profile) => {
+                            Ok((profile, public_key)) => {
                                 let address = profile.address.address.clone();
-                                orc.register_executor(profile);
-                                // Layer-4 strict signature mode: register the
-                                // executor's SPHINCS+ key (identity = its
-                                // address string) so execution proofs are
-                                // signature-checked at settlement.
-                                orc.layer4.register_executor_key(
-                                    &bleep_interop::types::UniversalAddress::new(
-                                        parse_connect_chain(&req.chain)
-                                            .unwrap_or(bleep_interop::types::ChainId::BLEEP),
-                                        req.address.clone(),
-                                    ),
-                                    hex::decode(req.address.trim().trim_start_matches("0x"))
-                                        .unwrap_or_default(),
-                                );
-                                connect_ok(&serde_json::json!({
-                                    "executor_address": address,
-                                    "status": "registered",
-                                }))
+                                // The profile and proof-signing key become
+                                // visible in one durable snapshot. Invalid
+                                // hex is rejected above rather than silently
+                                // registering an empty key.
+                                let registration =
+                                    orc.register_executor_with_key(profile, public_key);
+                                match registration {
+                                    Ok(()) => connect_ok(&serde_json::json!({
+                                        "executor_address": address,
+                                        "status": "registered",
+                                    })),
+                                    Err(error) => {
+                                        connect_err(error.to_string(), connect_error_status(&error))
+                                    }
+                                }
                             }
                             Err(reply) => reply,
                         }
@@ -4880,6 +5051,7 @@ fn connect_submit_bid(
                         Ok(intent_id) => {
                             let parsed: Result<ExecutorBid, Box<dyn warp::Reply + Send>> = (|| {
                                 let chain = parse_connect_chain(&req.executor_chain)?;
+                                chain.ensure_supported().map_err(connect_engine_err)?;
                                 let signature =
                                     hex::decode(req.signature_hex.trim().trim_start_matches("0x"))
                                         .map_err(|_| {
@@ -4958,6 +5130,7 @@ fn connect_execution_proof(
                         Ok(intent_id) => {
                             let parsed: Result<ExecutionProof, Box<dyn warp::Reply + Send>> = (|| {
                                 let chain = parse_connect_chain(&req.executor_chain)?;
+                                chain.ensure_supported().map_err(connect_engine_err)?;
                                 let _ = TypesChainId::BLEEP; // keep import anchored
                                 let signature = hex::decode(
                                     req.executor_signature_hex

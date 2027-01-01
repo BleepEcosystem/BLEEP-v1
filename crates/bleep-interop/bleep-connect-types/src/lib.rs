@@ -58,7 +58,100 @@ pub enum ChainId {
     Custom(u32),
 }
 
+/// The verification family available for a chain.
+///
+/// This is deliberately kept in the types crate: Layer 4, messaging,
+/// adapters, and RPC all need the same admission decision. A class other
+/// than [`VerifierClass::FailClosed`] means that a real verifier
+/// implementation exists; it does **not** mean that an operator has
+/// supplied the checkpoint or committee needed to use it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifierClass {
+    EvmLightClient,
+    BitcoinSpv,
+    BleepFinalityCertificates,
+    FailClosed,
+}
+
+impl VerifierClass {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::EvmLightClient => "evm_light_client",
+            Self::BitcoinSpv => "bitcoin_spv",
+            Self::BleepFinalityCertificates => "bleep_finality_certificates",
+            Self::FailClosed => "unsupported",
+        }
+    }
+}
+
+/// Every named chain identity declared by this protocol version.
+///
+/// `Custom(u32)` is intentionally not enumerable; its class is always
+/// [`VerifierClass::FailClosed`], and admission rejects it individually.
+pub const NAMED_CHAIN_IDS: &[ChainId] = &[
+    ChainId::Ethereum,
+    ChainId::Bitcoin,
+    ChainId::Solana,
+    ChainId::Polygon,
+    ChainId::Arbitrum,
+    ChainId::Optimism,
+    ChainId::Base,
+    ChainId::Avalanche,
+    ChainId::BSC,
+    ChainId::Cosmos,
+    ChainId::Near,
+    ChainId::Polkadot,
+    ChainId::ZkSync,
+    ChainId::StarkNet,
+    ChainId::Filecoin,
+    ChainId::Celestia,
+    ChainId::Sui,
+    ChainId::Aptos,
+    ChainId::BLEEP,
+];
+
 impl ChainId {
+    /// Exhaustive verification coverage for every declared chain variant.
+    pub fn verifier_class(self) -> VerifierClass {
+        match self {
+            ChainId::Ethereum
+            | ChainId::Polygon
+            | ChainId::Arbitrum
+            | ChainId::Optimism
+            | ChainId::Base
+            | ChainId::BSC
+            | ChainId::Avalanche
+            | ChainId::ZkSync => VerifierClass::EvmLightClient,
+            ChainId::Bitcoin => VerifierClass::BitcoinSpv,
+            ChainId::BLEEP => VerifierClass::BleepFinalityCertificates,
+            ChainId::Solana
+            | ChainId::Cosmos
+            | ChainId::Near
+            | ChainId::Polkadot
+            | ChainId::StarkNet
+            | ChainId::Filecoin
+            | ChainId::Celestia
+            | ChainId::Sui
+            | ChainId::Aptos
+            | ChainId::Custom(_) => VerifierClass::FailClosed,
+        }
+    }
+
+    /// Whether a real verification implementation exists for this chain.
+    /// Configuration of that implementation is a separate, fail-closed step.
+    pub fn is_supported(self) -> bool {
+        self.verifier_class() != VerifierClass::FailClosed
+    }
+
+    /// Reject chains for which BLEEP has no real verifier.
+    pub fn ensure_supported(self) -> BleepConnectResult<()> {
+        if self.is_supported() {
+            Ok(())
+        } else {
+            Err(BleepConnectError::UnsupportedChain(self))
+        }
+    }
+
     pub fn canonical_name(&self) -> &str {
         match self {
             ChainId::Ethereum => "ethereum",
@@ -93,7 +186,14 @@ impl std::fmt::Display for ChainId {
 
 impl ChainId {
     pub fn from_name(name: &str) -> Option<Self> {
-        match name.to_lowercase().as_str() {
+        let normalized = name.to_ascii_lowercase();
+        if let Some(id) = normalized
+            .strip_prefix("custom-")
+            .and_then(|value| value.parse::<u32>().ok())
+        {
+            return Some(ChainId::Custom(id));
+        }
+        match normalized.as_str() {
             "ethereum" => Some(ChainId::Ethereum),
             "bitcoin" => Some(ChainId::Bitcoin),
             "solana" => Some(ChainId::Solana),
@@ -277,22 +377,110 @@ pub struct InstantIntent {
     pub escrow_proof: Vec<u8>,
 }
 
+/// Domain separation for the canonical Layer-4 instant-intent identifier.
+///
+/// The identifier format is versioned independently of the snapshot container:
+/// changing the fields committed by an intent must not silently reinterpret an
+/// old identifier as a different transfer.
+pub const INSTANT_INTENT_DOMAIN: &[u8] = b"BLEEP-CONNECT-INTENT-V2:";
+
+fn put_intent_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+
+/// Encode a chain without conflating `Custom(n)` with a named chain whose
+/// numeric `to_u32()` value happens to equal `n`.
+fn put_intent_chain(out: &mut Vec<u8>, chain: ChainId) {
+    match chain {
+        ChainId::Custom(id) => {
+            out.push(1u8);
+            out.extend_from_slice(&id.to_be_bytes());
+        }
+        _ => {
+            out.push(0u8);
+            out.extend_from_slice(&chain.to_u32().to_be_bytes());
+        }
+    }
+}
+
+fn put_intent_address(out: &mut Vec<u8>, address: &UniversalAddress) {
+    put_intent_chain(out, address.chain);
+    put_intent_bytes(out, address.address.as_bytes());
+}
+
+fn put_intent_asset(out: &mut Vec<u8>, asset: &AssetId) {
+    put_intent_chain(out, asset.chain);
+    match &asset.contract_address {
+        Some(address) => {
+            out.push(1u8);
+            put_intent_bytes(out, address.as_bytes());
+        }
+        None => out.push(0u8),
+    }
+    match &asset.token_id {
+        Some(token_id) => {
+            out.push(1u8);
+            put_intent_bytes(out, token_id.as_bytes());
+        }
+        None => out.push(0u8),
+    }
+    out.push(asset.asset_type as u8);
+}
+
 impl InstantIntent {
+    /// Canonical encoding of the complete stored intent.
+    ///
+    /// The derived `intent_id` field is deliberately excluded: it is a cache
+    /// of [`Self::calculate_id`], not an independent input. Every other field,
+    /// including the opaque signature and escrow evidence, is length-prefixed
+    /// or fixed-width encoded. In particular, changing an asset, destination
+    /// minimum, expiry, signature, or escrow proof changes the intent ID.
+    /// Length prefixes prevent concatenation ambiguities between addresses,
+    /// contract/token identifiers, and variable-length evidence.
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(256 + self.signature.len() + self.escrow_proof.len());
+        out.extend_from_slice(&self.created_at.to_be_bytes());
+        out.extend_from_slice(&self.expires_at.to_be_bytes());
+        put_intent_chain(&mut out, self.source_chain);
+        put_intent_chain(&mut out, self.dest_chain);
+        put_intent_asset(&mut out, &self.source_asset);
+        put_intent_asset(&mut out, &self.dest_asset);
+        out.extend_from_slice(&self.source_amount.to_be_bytes());
+        out.extend_from_slice(&self.min_dest_amount.to_be_bytes());
+        put_intent_address(&mut out, &self.sender);
+        put_intent_address(&mut out, &self.recipient);
+        out.extend_from_slice(&self.max_solver_reward_bps.to_be_bytes());
+        out.extend_from_slice(&self.slippage_tolerance_bps.to_be_bytes());
+        out.extend_from_slice(&self.nonce.to_be_bytes());
+        put_intent_bytes(&mut out, &self.signature);
+        put_intent_bytes(&mut out, self.escrow_tx_hash.as_bytes());
+        put_intent_bytes(&mut out, &self.escrow_proof);
+        out
+    }
+
+    /// Hash the canonical intent encoding under the versioned Layer-4 domain.
     pub fn calculate_id(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
-        hasher.update(b"BLEEP-CONNECT-INTENT-V1:");
-        hasher.update(self.source_chain.to_u32().to_be_bytes());
-        hasher.update(self.dest_chain.to_u32().to_be_bytes());
-        hasher.update(self.source_amount.to_be_bytes());
-        hasher.update(self.sender.to_bytes());
-        hasher.update(self.recipient.to_bytes());
-        hasher.update(self.nonce.to_be_bytes());
-        hasher.update(self.created_at.to_be_bytes());
+        hasher.update(INSTANT_INTENT_DOMAIN);
+        hasher.update(self.canonical_bytes());
+        hasher.finalize().into()
+    }
 
-        let result = hasher.finalize();
-        let mut id = [0u8; 32];
-        id.copy_from_slice(&result);
-        id
+    /// Return the canonical ID, rejecting a non-zero cached ID that disagrees
+    /// with the intent contents. A zero cache is accepted for compatibility
+    /// with callers that construct an intent before submission; submission and
+    /// durable restoration populate it with the calculated ID.
+    pub fn validate_canonical_id(&self) -> BleepConnectResult<[u8; 32]> {
+        let calculated = self.calculate_id();
+        if self.intent_id != [0u8; 32] && self.intent_id != calculated {
+            return Err(BleepConnectError::InternalError(format!(
+                "cached intent ID {} does not match canonical ID {}",
+                hex::encode(self.intent_id),
+                hex::encode(calculated)
+            )));
+        }
+        Ok(calculated)
     }
 
     pub fn is_expired(&self, current_time: u64) -> bool {
@@ -715,6 +903,11 @@ pub enum BleepConnectError {
     #[error("Invalid chain ID: {0}")]
     InvalidChainId(String),
 
+    /// The chain has no real source verifier in this build. Admission
+    /// rejects it instead of accepting an intent that can never be proven.
+    #[error("Unsupported chain: {0}")]
+    UnsupportedChain(ChainId),
+
     #[error("Invalid address format: {0}")]
     InvalidAddress(String),
 
@@ -925,5 +1118,114 @@ mod tests {
         let id2 = intent.calculate_id();
         assert_eq!(id1, id2); // Deterministic
         assert_ne!(id1, [0u8; 32]); // Non-zero
+    }
+
+    #[test]
+    fn instant_intent_id_binds_every_stored_field() {
+        let base = InstantIntent {
+            intent_id: [0u8; 32],
+            created_at: 1_700_000_000,
+            expires_at: 1_700_000_300,
+            source_chain: ChainId::BLEEP,
+            dest_chain: ChainId::Ethereum,
+            source_asset: AssetId::native(ChainId::BLEEP),
+            dest_asset: AssetId::native(ChainId::Ethereum),
+            source_amount: 1_000_000_000,
+            min_dest_amount: 950_000_000,
+            sender: UniversalAddress::new(ChainId::BLEEP, "sender".into()),
+            recipient: UniversalAddress::ethereum("0xrecipient"),
+            max_solver_reward_bps: 50,
+            slippage_tolerance_bps: 100,
+            nonce: 7,
+            signature: vec![1, 2, 3],
+            escrow_tx_hash: "0xescrow".into(),
+            escrow_proof: vec![4, 5],
+        };
+        let baseline = base.calculate_id();
+        macro_rules! assert_changed {
+            ($field:ident, $value:expr) => {{
+                let mut changed = base.clone();
+                changed.$field = $value;
+                assert_ne!(
+                    changed.calculate_id(),
+                    baseline,
+                    "ID did not bind {}",
+                    stringify!($field)
+                );
+            }};
+        }
+        assert_changed!(created_at, base.created_at + 1);
+        assert_changed!(expires_at, base.expires_at + 1);
+        assert_changed!(source_chain, ChainId::Bitcoin);
+        assert_changed!(dest_chain, ChainId::Bitcoin);
+        assert_changed!(source_amount, base.source_amount + 1);
+        assert_changed!(min_dest_amount, base.min_dest_amount + 1);
+        assert_changed!(max_solver_reward_bps, base.max_solver_reward_bps + 1);
+        assert_changed!(slippage_tolerance_bps, base.slippage_tolerance_bps + 1);
+        assert_changed!(nonce, base.nonce + 1);
+        assert_changed!(signature, vec![1, 2, 4]);
+        assert_changed!(escrow_tx_hash, "0xother-escrow".into());
+        assert_changed!(escrow_proof, vec![4, 6]);
+
+        let mut changed = base.clone();
+        changed.source_asset.contract_address = Some("0xtoken".into());
+        assert_ne!(changed.calculate_id(), baseline);
+        let mut changed = base.clone();
+        changed.dest_asset.token_id = Some("token-1".into());
+        assert_ne!(changed.calculate_id(), baseline);
+        let mut changed = base.clone();
+        changed.sender.address.push_str("-other");
+        assert_ne!(changed.calculate_id(), baseline);
+        let mut changed = base.clone();
+        changed.recipient.chain = ChainId::Bitcoin;
+        assert_ne!(changed.calculate_id(), baseline);
+
+        // The cached field is derived, not an independent input. A non-zero
+        // mismatch is rejected instead of being trusted by proof callers.
+        let mut cached = base.clone();
+        cached.intent_id = baseline;
+        assert_eq!(cached.validate_canonical_id().unwrap(), baseline);
+        cached.intent_id[0] ^= 1;
+        assert!(cached.validate_canonical_id().is_err());
+        let mut derived = base.clone();
+        derived.intent_id = [9u8; 32];
+        assert_eq!(derived.calculate_id(), baseline);
+    }
+
+    #[test]
+    fn verifier_matrix_covers_every_declared_chain() {
+        for chain in NAMED_CHAIN_IDS {
+            let class = chain.verifier_class();
+            assert_eq!(
+                chain.ensure_supported().is_ok(),
+                class != VerifierClass::FailClosed,
+                "inconsistent admission policy for {chain:?}"
+            );
+        }
+        assert!(ChainId::Ethereum.is_supported());
+        assert!(ChainId::Bitcoin.is_supported());
+        assert!(ChainId::BLEEP.is_supported());
+
+        for chain in [
+            ChainId::Solana,
+            ChainId::Cosmos,
+            ChainId::Near,
+            ChainId::Polkadot,
+            ChainId::StarkNet,
+            ChainId::Filecoin,
+            ChainId::Celestia,
+            ChainId::Sui,
+            ChainId::Aptos,
+            ChainId::Custom(1337),
+        ] {
+            assert!(matches!(
+                chain.ensure_supported(),
+                Err(BleepConnectError::UnsupportedChain(unsupported)) if unsupported == chain
+            ));
+        }
+        assert_eq!(
+            ChainId::from_name("custom-1337"),
+            Some(ChainId::Custom(1337))
+        );
     }
 }

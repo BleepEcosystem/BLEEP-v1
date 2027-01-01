@@ -2457,6 +2457,27 @@ mod committed_block_tests {
     }
 }
 
+/// Operator-supplied source-proof trust inputs. This file contains public
+/// checkpoints/committee data, never private keys. It is intentionally loaded
+/// only at startup; the RPC does not provide an unauthenticated trust-update
+/// path.
+#[derive(Debug, serde::Deserialize)]
+struct ConnectSourceProofFile {
+    #[serde(default)]
+    evm: Vec<ConnectEvmTrustFileEntry>,
+    bitcoin: Option<bleep_interop::adapters::BitcoinChainConfig>,
+    bleep_committee: Option<bleep_interop::adapters::BleepCommitteeSnapshot>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct ConnectEvmTrustFileEntry {
+    chain: bleep_interop::types::ChainId,
+    eip155_chain_id: Option<u64>,
+    finality_blocks: Option<u64>,
+    sync_checkpoint: bleep_interop::adapters::EvmCheckpoint,
+    finalized_checkpoint: bleep_interop::adapters::EvmCheckpoint,
+}
+
 /// Start the node and run until shutdown.
 ///
 /// Every startup failure is returned as an error so the entry point can report it
@@ -2905,8 +2926,49 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
             commitment_chain_block_interval_secs: 6,
             layer2_threshold: 100_000_000_000_000,
         };
+        let nullifiers = Arc::new(
+            bleep_interop::GlobalNullifierSet::open(
+                PathBuf::from(&state_dir)
+                    .join("bleep-connect")
+                    .join("nullifiers"),
+            )
+            .map_err(|error| format!("BleepConnect nullifier store init: {error}"))?,
+        );
+        let nullifier_set: Arc<dyn bleep_interop::layer4::NullifierSet> = nullifiers;
+        let mut builder = BleepConnectBuilder::with_config(config);
+        if let Ok(path) = std::env::var("BLEEP_CONNECT_SOURCE_PROOF_CONFIG") {
+            let raw = std::fs::read_to_string(&path).map_err(|error| {
+                format!("BleepConnect source-proof config read {path}: {error}")
+            })?;
+            let trust: ConnectSourceProofFile = serde_json::from_str(&raw).map_err(|error| {
+                format!("BleepConnect source-proof config parse {path}: {error}")
+            })?;
+            for entry in trust.evm {
+                let mut chain_config =
+                    bleep_interop::adapters::EvmChainConfig::for_chain(entry.chain)
+                        .ok_or_else(|| format!("unsupported EVM source chain {:?}", entry.chain))?;
+                if let Some(chain_id) = entry.eip155_chain_id {
+                    chain_config.eip155_chain_id = chain_id;
+                }
+                if let Some(finality_blocks) = entry.finality_blocks {
+                    chain_config.finality_blocks = finality_blocks;
+                }
+                builder = builder.with_evm_config(
+                    chain_config,
+                    entry.sync_checkpoint,
+                    entry.finalized_checkpoint,
+                );
+            }
+            if let Some(bitcoin) = trust.bitcoin {
+                builder = builder.with_bitcoin_config(bitcoin);
+            }
+            if let Some(committee) = trust.bleep_committee {
+                builder = builder.with_bleep_committee(committee);
+            }
+        }
         let kp = ClassicalKeyPair::generate();
-        BleepConnectBuilder::with_config(config)
+        builder
+            .with_nullifiers(nullifier_set)
             .build(kp)
             .await
             .map_err(|e| format!("BleepConnectOrchestrator init: {}", e))?

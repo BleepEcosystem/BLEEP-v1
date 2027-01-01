@@ -62,11 +62,21 @@ bleep-rpc
 | `GET` | `/rpc/economics/fee` | Current base fee |
 | `GET` | `/rpc/oracle/price/{asset}` | Latest aggregated price |
 | `POST` | `/rpc/oracle/update` | Submit oracle price update |
-| `GET` | `/rpc/connect/intents/pending` | Pending Layer 4 intents |
+| `GET` | `/rpc/connect/intents/pending` | Pending Layer 4 intents, including each complete canonical `intent` object and calculated `intent_id` |
 | `POST` | `/rpc/connect/intent` | Submit new cross-chain intent |
 | `GET` | `/rpc/connect/intent/{id}` | Intent status |
 | `POST` | `/rpc/pat/mint` | Mint PAT tokens |
 | `GET` | `/rpc/pat/balance/{address}` | PAT token balance |
+
+For `/rpc/connect/intents/pending`, each entry contains the legacy flat fields
+plus `intent` (the complete serializable `InstantIntent`) and `intent_id` (the
+hex-encoded canonical V2 ID). Remote executors require both the complete object
+and matching IDs; they reject flat-only responses rather than inventing missing
+assets, signatures, or escrow evidence. The flat fields are a compatibility
+view, not a sufficient execution payload. Nested `u128` amounts are emitted as
+exact JSON integers; clients without 128-bit integer support must use an
+arbitrary-precision JSON parser or the flat decimal-string amount fields and
+must not round them through IEEE-754 numbers.
 
 Explorer data is read from the attached live `Blockchain`, `StateManager`, and
 `ValidatorRegistry`. The explorer returns `503` when a required subsystem is
@@ -135,7 +145,7 @@ Which routes require a token:
 |---|---|
 | Transaction submission (`/rpc/tx`, `/rpc/validator/stake`, `/rpc/validator/evidence`) | Bearer token with the matching permission |
 | Validator set changes, governance propose/vote, oracle operator registration and price updates, chaos status | Bearer token with the matching permission |
-| Layer-3 intent submission (`POST /rpc/connect/intent`) | **Public by design**: an intent is a signed user request, and the executor bond — not the API — is what makes it safe to accept |
+| Layer-4 intent, bid, executor-registration, and execution-proof mutations (`POST /rpc/connect/*`) | Bearer token with `SubmitTransaction` permission |
 | Chain queries, explorer views, metrics, economics/oracle reads, BLEEP Connect read views, shard and index views | Public read-only |
 
 Anything that mutates state or spends an operator's authority is authenticated;

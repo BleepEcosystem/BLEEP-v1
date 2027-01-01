@@ -10,7 +10,7 @@
 //!
 //! ```text
 //! bleep-connect-types            — shared type definitions (ChainId, InstantIntent, …)
-//! bleep-connect-crypto           — SPHINCS+, Kyber1024, Ed25519, AES-GCM
+//! bleep-connect-crypto           — SPHINCS+, ML-KEM, AES-GCM (PQ stack)
 //! bleep-connect-commitment-chain — BFT micro-chain that anchors cross-chain state
 //! bleep-connect-adapters         — per-chain encode/verify adapters (ETH, SOL, …)
 //! bleep-connect-executor         — executor node: monitors pool, bids, executes

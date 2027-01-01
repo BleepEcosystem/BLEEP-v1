@@ -146,6 +146,14 @@ impl EvmChainConfig {
     }
 }
 
+/// A weak-subjectivity checkpoint trusted by the operator. The first header
+/// in an anchored EVM proof must have exactly this number and hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvmCheckpoint {
+    pub number: u64,
+    pub block_hash: [u8; 32],
+}
+
 /// A (subset of) Ethereum block header fields needed for verification.
 /// Serde helper for fixed 256-byte arrays (serde's builtin array impls
 /// stop at 32 elements; the EVM logs bloom is 256 bytes).
@@ -249,7 +257,7 @@ pub fn verify_header_chain(headers: &[EvmBlockHeader]) -> VerificationResult<()>
         }
         if i > 0 {
             let prev = &headers[i - 1];
-            if header.number != prev.number + 1 {
+            if prev.number.checked_add(1) != Some(header.number) {
                 return Err(VerificationError::BrokenHeaderChain(format!(
                     "header numbers not consecutive: {} -> {}",
                     prev.number, header.number
@@ -677,6 +685,39 @@ impl BleepCommitteeSnapshot {
         }
         hasher.finalize().into()
     }
+
+    /// Validate the trust input before it can become a verifier. The snapshot
+    /// retains its committed order; validation rejects duplicate identities
+    /// without silently sorting a historical committee.
+    pub fn validate(&self) -> VerificationResult<()> {
+        use std::collections::HashSet;
+        if self.members.is_empty() {
+            return Err(VerificationError::InvalidFinalityCertificate(
+                "committee snapshot is empty".into(),
+            ));
+        }
+        let mut ids = HashSet::with_capacity(self.members.len());
+        let mut total = 0u128;
+        for member in &self.members {
+            if !ids.insert(&member.validator_id) {
+                return Err(VerificationError::InvalidFinalityCertificate(
+                    "duplicate validator in committee snapshot".into(),
+                ));
+            }
+            if member.validator_id.trim().is_empty()
+                || member.public_key.len() != 64
+                || member.voting_power == 0
+            {
+                return Err(VerificationError::InvalidFinalityCertificate(
+                    "invalid committee identity, key, or zero voting power".into(),
+                ));
+            }
+            total = total.checked_add(member.voting_power).ok_or_else(|| {
+                VerificationError::InvalidFinalityCertificate("committee power overflow".into())
+            })?;
+        }
+        Ok(())
+    }
 }
 
 /// One validator's finality-certificate signature.
@@ -721,6 +762,7 @@ impl BleepFinalityClaim {
         committee: &BleepCommitteeSnapshot,
     ) -> VerificationResult<u128> {
         use std::collections::HashSet;
+        committee.validate()?;
         self.header.verify_hash()?;
         if self.header.epoch_id != self.finalized_epoch {
             return Err(VerificationError::InvalidFinalityCertificate(
@@ -780,6 +822,7 @@ impl BleepFinalityClaim {
     /// voting power (floor rule identical to bleep-consensus'
     /// `two_thirds_threshold`).
     pub fn verify(&self, committee: &BleepCommitteeSnapshot) -> VerificationResult<()> {
+        committee.validate()?;
         let signed = self.signed_voting_power(committee)?;
         let total = committee.total_power();
         let threshold = (total / 3) * 2 + ((total % 3) * 2) / 3;
@@ -801,20 +844,55 @@ impl BleepFinalityClaim {
 /// `path` contains the sibling hash at every level from leaf to root
 /// (sibling of the duplicated last node is itself).
 ///
-/// SECURITY: this function does NOT bind `tx_count` to the root; it only
-/// checks path depth. The count must come from a committed header field.
+/// The transaction Merkle path is checked against the certified header root,
+/// and the ordered, domain-separated signature-commitment leaves are checked
+/// against the header's separate signature commitment. The latter binds
+/// `tx_count`, which the transaction Merkle root alone cannot do under BLEEP's
+/// duplicate-last tree rule. Canonical empty leaves are rejected because they
+/// would make distinct leaf counts collide with the padding used by the
+/// signature commitment.
 pub fn verify_bleep_tx_inclusion(
     claim: &BleepBlockClaim,
     leaf_tx_hash: [u8; 32],
     leaf_index: usize,
     tx_count: usize,
     path: &[[u8; 32]],
+    signature_hashes: &[[u8; 32]],
 ) -> VerificationResult<()> {
     if tx_count == 0 || leaf_index >= tx_count {
         return Err(VerificationError::InclusionProofFailed(
             "leaf index out of range".into(),
         ));
     }
+    if signature_hashes.len() != tx_count {
+        return Err(VerificationError::InclusionProofFailed(format!(
+            "signature hash count {} != transaction count {tx_count}",
+            signature_hashes.len()
+        )));
+    }
+    // `merkle_root_from_hashes` pads to a power of two with this canonical
+    // empty leaf. Without this check, a five-leaf commitment and a six-leaf
+    // commitment whose sixth leaf is the padding value have the same root.
+    // Together with duplicate-last transaction padding, that would let a
+    // caller change tx_count while reusing the certified header roots.
+    let empty_leaf = bleep_crypto::merkle_empty_leaf();
+    if signature_hashes.iter().any(|hash| hash == &empty_leaf) {
+        return Err(VerificationError::InclusionProofFailed(
+            "signature commitment contains a canonical padding leaf".into(),
+        ));
+    }
+    let committed_root = bleep_crypto::merkle_commitment::merkle_root_from_hashes(signature_hashes)
+        .ok_or_else(|| {
+            VerificationError::InclusionProofFailed(
+                "empty signature commitment for a non-empty block".into(),
+            )
+        })?;
+    if committed_root != claim.sig_commitment_root {
+        return Err(VerificationError::InclusionProofFailed(
+            "signature hashes do not match the certified signature commitment".into(),
+        ));
+    }
+
     // Expected depth under the duplicate-last rule.
     let mut level_len = tx_count;
     let mut depth = 0usize;
@@ -867,7 +945,8 @@ pub enum ChainHeader {
 }
 
 /// Evidence that a specific transaction is included in a specific block.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "chain", content = "proof", rename_all = "snake_case")]
 pub enum TxInclusionProof {
     /// EVM: MPT proof against `transactions_root`.
     Evm {
@@ -876,9 +955,26 @@ pub enum TxInclusionProof {
         tx_rlp: Vec<u8>,
         proof_nodes: Vec<Vec<u8>>,
     },
-    /// Bitcoin: `SHA256d` Merkle branch against the header `merkle_root`.
+    /// EVM inclusion with weak-subjectivity anchoring and finality evidence.
+    /// `headers` starts at the verifier's configured checkpoint and ends at
+    /// the observed head; `header_index` selects the inclusion block. The
+    /// legacy `Evm` variant is intentionally not accepted by live verifiers.
+    EvmAnchored {
+        header: EvmBlockHeader,
+        headers: Vec<EvmBlockHeader>,
+        header_index: usize,
+        tx_index: u64,
+        tx_rlp: Vec<u8>,
+        proof_nodes: Vec<Vec<u8>>,
+    },
+    /// Bitcoin: a `SHA256d` Merkle branch against an inclusion header in an
+    /// anchored header chain. `headers` must run from the configured trusted
+    /// checkpoint through the observed chain head; `header_index` identifies
+    /// the block containing the transaction. The final headers therefore also
+    /// provide the confirmation-depth evidence, not a caller-asserted height.
     Bitcoin {
-        header: crate::bitcoin::BitcoinHeader,
+        headers: Vec<crate::bitcoin::BitcoinHeader>,
+        header_index: usize,
         /// Transaction id in internal byte order.
         txid: [u8; 32],
         /// Position of `txid` in the block.
@@ -886,15 +982,48 @@ pub enum TxInclusionProof {
         /// Sibling hashes from the leaf upwards.
         branch: Vec<[u8; 32]>,
     },
-    /// BLEEP: Merkle path against the header `merkle_root`.
+    /// BLEEP: Merkle path against the header `merkle_root`. The ordered
+    /// signature hashes are required as well: `merkle_root` alone does not
+    /// commit to the transaction count under BLEEP's duplicate-last tree
+    /// rule, while `sig_commitment_root` commits to the complete ordered
+    /// transaction/signature list.
     Bleep {
         claim: BleepBlockClaim,
         leaf_tx_hash: [u8; 32],
         leaf_index: usize,
         tx_count: usize,
         path: Vec<[u8; 32]>,
+        /// Ordered domain-separated signature-commitment leaves, as returned
+        /// by `bleep_sig_availability::hash_sig`/`compute_sig_commitment`.
+        /// Their length must equal `tx_count`, their root must equal
+        /// `claim.sig_commitment_root`, and none may be the canonical empty
+        /// padding leaf.
+        signature_hashes: Vec<[u8; 32]>,
         finality: BleepFinalityClaim,
     },
+}
+
+impl TxInclusionProof {
+    /// The 32-byte transaction identifier committed by this proof.
+    /// EVM and BLEEP identifiers use their natural byte order. Bitcoin's proof
+    /// stores the internal little-endian txid, while `source_tx_ref` uses the
+    /// conventional reversed display order.
+    pub fn transaction_id(&self) -> [u8; 32] {
+        match self {
+            Self::Evm { tx_rlp, .. } | Self::EvmAnchored { tx_rlp, .. } => keccak256(tx_rlp),
+            Self::Bitcoin { txid, .. } => {
+                let mut display = *txid;
+                display.reverse();
+                display
+            }
+            Self::Bleep { leaf_tx_hash, .. } => *leaf_tx_hash,
+        }
+    }
+
+    /// Canonical hexadecimal transaction identifier committed by this proof.
+    pub fn transaction_id_hex(&self) -> String {
+        format!("0x{}", hex::encode(self.transaction_id()))
+    }
 }
 
 /// Modular source-chain verifier. Implementations are per-chain-family
@@ -902,6 +1031,16 @@ pub enum TxInclusionProof {
 /// adding an implementation, not touching the engine (§2 Layer 1).
 pub trait SourceChainVerifier: Send + Sync {
     fn chain_id(&self) -> ChainId;
+    /// Whether this is only an explicit refusal placeholder. Real verifiers
+    /// use the default `false`; fail-closed entries override this to `true`.
+    fn is_fail_closed(&self) -> bool {
+        false
+    }
+    /// Whether the operator has supplied all trust inputs needed by this
+    /// verifier. Implementations with checkpoints/committees override this.
+    fn is_configured(&self) -> bool {
+        true
+    }
     /// Human-readable statement of this verifier's trust assumptions (§5).
     fn security_assumptions(&self) -> &'static str;
     /// Verify a contiguous header chain (continuity + linkage).
@@ -912,20 +1051,143 @@ pub trait SourceChainVerifier: Send + Sync {
     fn verify_finality(&self, block_number: u64, head_number: u64) -> VerificationResult<()>;
 }
 
-/// EVM source verifier parameterised by per-network config.
+/// EVM source verifier parameterised by per-network config and two explicit
+/// trust inputs. The sync checkpoint authenticates the start of the supplied
+/// chain; the finalized checkpoint authenticates its end. Both are required
+/// for live admission and proof verification.
 #[derive(Debug, Clone)]
 pub struct EvmSourceVerifier {
     pub config: EvmChainConfig,
+    pub trusted_checkpoint: Option<EvmCheckpoint>,
+    pub trusted_finalized_checkpoint: Option<EvmCheckpoint>,
 }
 
 impl EvmSourceVerifier {
     pub fn new(config: EvmChainConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            trusted_checkpoint: None,
+            trusted_finalized_checkpoint: None,
+        }
     }
 
-    /// Sepolia verifier (initial integration target).
+    /// Bind an EVM verifier to an operator-supplied sync checkpoint and a
+    /// separate finalized checkpoint. The finalized checkpoint is trusted
+    /// finality evidence; a mere confirmation depth is not a substitute.
+    pub fn with_checkpoints(
+        config: EvmChainConfig,
+        checkpoint: EvmCheckpoint,
+        finalized_checkpoint: EvmCheckpoint,
+    ) -> Self {
+        Self {
+            config,
+            trusted_checkpoint: Some(checkpoint),
+            trusted_finalized_checkpoint: Some(finalized_checkpoint),
+        }
+    }
+
+    /// Compatibility constructor for a sync-only configuration. It remains
+    /// deliberately unconfigured: live proofs require `with_checkpoints`.
+    pub fn with_checkpoint(config: EvmChainConfig, checkpoint: EvmCheckpoint) -> Self {
+        Self {
+            config,
+            trusted_checkpoint: Some(checkpoint),
+            trusted_finalized_checkpoint: None,
+        }
+    }
+
+    /// Sepolia verifier (initial integration target). This constructor has
+    /// no trusted checkpoints; use [`Self::with_checkpoints`] for live proofs.
     pub fn sepolia() -> Self {
         Self::new(EvmChainConfig::sepolia())
+    }
+
+    fn trust_checkpoints(&self) -> VerificationResult<(EvmCheckpoint, EvmCheckpoint)> {
+        let checkpoint = self.trusted_checkpoint.ok_or_else(|| {
+            VerificationError::Malformed(
+                "EVM source proof requires an operator-configured sync checkpoint".into(),
+            )
+        })?;
+        let finalized = self.trusted_finalized_checkpoint.ok_or_else(|| {
+            VerificationError::InvalidFinalityCertificate(
+                "EVM source proof requires an operator-trusted finalized checkpoint".into(),
+            )
+        })?;
+        if finalized.number < checkpoint.number {
+            return Err(VerificationError::InvalidFinalityCertificate(
+                "EVM finalized checkpoint predates the sync checkpoint".into(),
+            ));
+        }
+        Ok((checkpoint, finalized))
+    }
+
+    /// Verify continuity and the exact pair of trusted endpoints. Requiring
+    /// both endpoint hashes prevents an attacker from substituting a fabricated
+    /// suffix after an otherwise valid checkpoint.
+    fn verify_anchored_headers(&self, headers: &[EvmBlockHeader]) -> VerificationResult<()> {
+        let (checkpoint, finalized) = self.trust_checkpoints()?;
+        let first = headers
+            .first()
+            .ok_or_else(|| VerificationError::BrokenHeaderChain("empty EVM header chain".into()))?;
+        let last = headers
+            .last()
+            .ok_or_else(|| VerificationError::BrokenHeaderChain("empty EVM header chain".into()))?;
+        if first.number != checkpoint.number || first.hash() != checkpoint.block_hash {
+            return Err(VerificationError::BrokenHeaderChain(format!(
+                "EVM header chain does not start at the configured sync checkpoint {} ({})",
+                checkpoint.number,
+                hex::encode(checkpoint.block_hash)
+            )));
+        }
+        if last.number != finalized.number || last.hash() != finalized.block_hash {
+            return Err(VerificationError::BrokenHeaderChain(format!(
+                "EVM header chain does not end at the trusted finalized checkpoint {} ({})",
+                finalized.number,
+                hex::encode(finalized.block_hash)
+            )));
+        }
+        let expected_len = finalized
+            .number
+            .checked_sub(checkpoint.number)
+            .and_then(|distance| distance.checked_add(1))
+            .ok_or_else(|| {
+                VerificationError::BrokenHeaderChain("EVM checkpoint height overflow".into())
+            })?;
+        let actual_len = u64::try_from(headers.len()).map_err(|_| {
+            VerificationError::BrokenHeaderChain("EVM header chain is too long".into())
+        })?;
+        if actual_len != expected_len {
+            return Err(VerificationError::BrokenHeaderChain(format!(
+                "EVM header chain length {} does not match checkpoint distance {expected_len}",
+                actual_len
+            )));
+        }
+        verify_header_chain(headers)
+    }
+
+    fn verify_anchored_inclusion(
+        &self,
+        header: &EvmBlockHeader,
+        headers: &[EvmBlockHeader],
+        header_index: usize,
+        tx_index: u64,
+        tx_rlp: &[u8],
+        proof_nodes: &[Vec<u8>],
+    ) -> VerificationResult<()> {
+        self.verify_anchored_headers(headers)?;
+        let (_, finalized) = self.trust_checkpoints()?;
+        let inclusion_header = headers.get(header_index).ok_or_else(|| {
+            VerificationError::Malformed("EVM inclusion header index is outside the chain".into())
+        })?;
+        if inclusion_header != header {
+            return Err(VerificationError::InclusionProofFailed(
+                "inclusion header is not in the anchored header chain".into(),
+            ));
+        }
+        // The head number comes from the operator-trusted finalized checkpoint,
+        // not from an untrusted RPC response.
+        require_finalized(&self.config, header.number, finalized.number)?;
+        verify_tx_inclusion(header, tx_index, tx_rlp, proof_nodes)
     }
 }
 
@@ -934,13 +1196,15 @@ impl SourceChainVerifier for EvmSourceVerifier {
         self.config.chain
     }
 
+    fn is_configured(&self) -> bool {
+        self.trusted_checkpoint.is_some() && self.trusted_finalized_checkpoint.is_some()
+    }
+
     fn security_assumptions(&self) -> &'static str {
-        "Relies on the source network's consensus honesty beyond the \
-         configured finality depth, and on header-chain continuity from \
-         a trusted checkpoint (weak subjectivity). Inclusion is proven \
-         against header roots; header hashes are not by themselves \
-         proof of PoS finality — the finality-depth check in this \
-         verifier defines the accepted settlement point."
+        "Relies on the operator-trusted sync and finalized checkpoints and on \
+         header-chain continuity between them. Inclusion is proven against \
+         header roots; the finalized checkpoint, not an untrusted head height, \
+         is the settlement finality anchor."
     }
 
     fn verify_header_chain(&self, headers: &[ChainHeader]) -> VerificationResult<()> {
@@ -960,17 +1224,30 @@ impl SourceChainVerifier for EvmSourceVerifier {
                 }
             }
         }
-        verify_header_chain(&evm_headers)
+        self.verify_anchored_headers(&evm_headers)
     }
 
     fn verify_tx_inclusion(&self, proof: &TxInclusionProof) -> VerificationResult<()> {
         match proof {
-            TxInclusionProof::Evm {
+            TxInclusionProof::Evm { .. } => Err(VerificationError::Malformed(
+                "unanchored EVM inclusion proof rejected; use EvmAnchored with sync and finalized checkpoints"
+                    .into(),
+            )),
+            TxInclusionProof::EvmAnchored {
                 header,
+                headers,
+                header_index,
                 tx_index,
                 tx_rlp,
                 proof_nodes,
-            } => verify_tx_inclusion(header, *tx_index, tx_rlp, proof_nodes),
+            } => self.verify_anchored_inclusion(
+                header,
+                headers,
+                *header_index,
+                *tx_index,
+                tx_rlp,
+                proof_nodes,
+            ),
             TxInclusionProof::Bitcoin { .. } => Err(VerificationError::Malformed(
                 "Bitcoin inclusion proof passed to EVM verifier".into(),
             )),
@@ -980,8 +1257,11 @@ impl SourceChainVerifier for EvmSourceVerifier {
         }
     }
 
-    fn verify_finality(&self, block_number: u64, head_number: u64) -> VerificationResult<()> {
-        require_finalized(&self.config, block_number, head_number)
+    fn verify_finality(&self, _block_number: u64, _head_number: u64) -> VerificationResult<()> {
+        Err(VerificationError::InvalidFinalityCertificate(
+            "EVM finality requires an anchored proof ending at a trusted finalized checkpoint; height/depth alone is insufficient"
+                .into(),
+        ))
     }
 }
 
@@ -1032,6 +1312,12 @@ impl SourceChainVerifier for BleepSourceVerifier {
                 }
             };
             claim.verify_hash()?;
+            if claim.epoch_id != self.committee.epoch {
+                return Err(VerificationError::InvalidFinalityCertificate(format!(
+                    "header epoch {} does not match pinned committee epoch {}",
+                    claim.epoch_id, self.committee.epoch
+                )));
+            }
             if let Some(p) = prev {
                 if claim.index != p.index + 1 {
                     return Err(VerificationError::BrokenHeaderChain(format!(
@@ -1074,6 +1360,7 @@ impl SourceChainVerifier for BleepSourceVerifier {
                 leaf_index,
                 tx_count,
                 path,
+                signature_hashes,
                 finality,
             } => {
                 // 1. The header in the inclusion proof must be exactly
@@ -1086,30 +1373,32 @@ impl SourceChainVerifier for BleepSourceVerifier {
                 // 2. Certificate validity (>2/3 stake, correct committee).
                 finality.verify(&self.committee)?;
                 // 3. Merkle inclusion of the leaf.
-                verify_bleep_tx_inclusion(claim, *leaf_tx_hash, *leaf_index, *tx_count, path)
+                verify_bleep_tx_inclusion(
+                    claim,
+                    *leaf_tx_hash,
+                    *leaf_index,
+                    *tx_count,
+                    path,
+                    signature_hashes,
+                )
             }
-            TxInclusionProof::Evm { .. } => Err(VerificationError::Malformed(
-                "EVM inclusion proof passed to BLEEP verifier".into(),
-            )),
+            TxInclusionProof::Evm { .. } | TxInclusionProof::EvmAnchored { .. } => Err(
+                VerificationError::Malformed("EVM inclusion proof passed to BLEEP verifier".into()),
+            ),
             TxInclusionProof::Bitcoin { .. } => Err(VerificationError::Malformed(
                 "Bitcoin inclusion proof passed to BLEEP verifier".into(),
             )),
         }
     }
 
-    fn verify_finality(&self, block_number: u64, head_number: u64) -> VerificationResult<()> {
-        // BLEEP PBFT-style finality is certificate-based, not depth-based:
-        // if the block is at or below the head and a valid certificate
-        // was presented during inclusion verification, it is final.
-        // Depth-only claims are explicitly NOT accepted here.
-        if block_number <= head_number {
-            Ok(())
-        } else {
-            Err(VerificationError::InsufficientFinality {
-                required: block_number,
-                actual: head_number,
-            })
-        }
+    fn verify_finality(&self, _block_number: u64, _head_number: u64) -> VerificationResult<()> {
+        // A height comparison cannot establish BLEEP finality. The only
+        // accepted path is `verify_tx_inclusion`, which verifies the exact
+        // header certificate against this epoch's pinned committee.
+        Err(VerificationError::InvalidFinalityCertificate(
+            "BLEEP finality requires a committee certificate; height/depth alone is insufficient"
+                .into(),
+        ))
     }
 }
 
@@ -1126,6 +1415,12 @@ pub struct FailClosedVerifier {
 impl SourceChainVerifier for FailClosedVerifier {
     fn chain_id(&self) -> ChainId {
         self.chain
+    }
+    fn is_fail_closed(&self) -> bool {
+        true
+    }
+    fn is_configured(&self) -> bool {
+        false
     }
     fn security_assumptions(&self) -> &'static str {
         "NONE — no verification is implemented for this chain. The \
@@ -1205,6 +1500,76 @@ mod tests {
         ));
         // Head behind block is never final.
         assert!(!is_finalized(&cfg, 100, 99));
+    }
+
+    #[test]
+    fn evm_inclusion_requires_checkpoint_anchor_and_finality() {
+        let tx_rlp = vec![0xde, 0xad];
+        // key = rlp(0) = 0x80; a single leaf commits that key to tx_rlp.
+        let leaf = crate::rlp::encode_list(&[
+            crate::rlp::RlpItem::Bytes(vec![0x20, 0x80]),
+            crate::rlp::RlpItem::Bytes(tx_rlp.clone()),
+        ]);
+        let mut first = sample_header(100, [0u8; 32], 1_000);
+        first.transactions_root = keccak256(&leaf);
+        let mut headers = vec![first.clone()];
+        for index in 1..12u64 {
+            let previous = headers.last().unwrap().hash();
+            let mut header = sample_header(100 + index, previous, 1_000 + index * 12);
+            header.transactions_root = first.transactions_root;
+            headers.push(header);
+        }
+        let config = EvmChainConfig::sepolia();
+        let finalized = headers.last().unwrap().clone();
+        let verifier = EvmSourceVerifier::with_checkpoints(
+            config.clone(),
+            EvmCheckpoint {
+                number: first.number,
+                block_hash: first.hash(),
+            },
+            EvmCheckpoint {
+                number: finalized.number,
+                block_hash: finalized.hash(),
+            },
+        );
+        let proof = TxInclusionProof::EvmAnchored {
+            header: first.clone(),
+            headers: headers.clone(),
+            header_index: 0,
+            tx_index: 0,
+            tx_rlp: tx_rlp.clone(),
+            proof_nodes: vec![leaf.clone()],
+        };
+        assert!(verifier.verify_tx_inclusion(&proof).is_ok());
+
+        // The old shape proves only against an untrusted header and is not a
+        // live settlement proof.
+        let legacy = TxInclusionProof::Evm {
+            header: first.clone(),
+            tx_index: 0,
+            tx_rlp: tx_rlp.clone(),
+            proof_nodes: vec![leaf.clone()],
+        };
+        assert!(verifier.verify_tx_inclusion(&legacy).is_err());
+
+        let wrong_anchor = EvmSourceVerifier::with_checkpoints(
+            config.clone(),
+            EvmCheckpoint {
+                number: first.number,
+                block_hash: [9u8; 32],
+            },
+            EvmCheckpoint {
+                number: finalized.number,
+                block_hash: finalized.hash(),
+            },
+        );
+        assert!(wrong_anchor.verify_tx_inclusion(&proof).is_err());
+
+        let mut short_proof = proof.clone();
+        if let TxInclusionProof::EvmAnchored { headers, .. } = &mut short_proof {
+            headers.pop();
+        }
+        assert!(verifier.verify_tx_inclusion(&short_proof).is_err());
     }
 
     #[test]
@@ -1368,21 +1733,91 @@ mod tests {
     fn bleep_tx_inclusion_mirrors_block_merkle() {
         // 5 leaves -> duplicate-last tree, depth 3.
         let leaves: Vec<[u8; 32]> = (0..5u8).map(|i| Sha3_256::digest([i]).into()).collect();
+        let signature_hashes: Vec<[u8; 32]> = (0..5u8)
+            .map(|i| Sha3_256::digest([i + 40]).into())
+            .collect();
         let (root, paths) = bleep_merkle(&leaves);
-        let claim = bleep_claim(10, "prev", &root);
+        let mut claim = bleep_claim(10, "prev", &root);
+        claim.sig_commitment_root =
+            bleep_crypto::merkle_commitment::merkle_root_from_hashes(&signature_hashes).unwrap();
+        claim.block_hash = claim.compute_block_hash();
         for (i, leaf) in leaves.iter().enumerate() {
-            assert!(verify_bleep_tx_inclusion(&claim, *leaf, i, leaves.len(), &paths[i]).is_ok());
+            assert!(verify_bleep_tx_inclusion(
+                &claim,
+                *leaf,
+                i,
+                leaves.len(),
+                &paths[i],
+                &signature_hashes,
+            )
+            .is_ok());
         }
-        // Tampered leaf, wrong index, wrong count all fail.
-        assert!(verify_bleep_tx_inclusion(&claim, [0xee; 32], 0, 5, &paths[0]).is_err());
-        assert!(verify_bleep_tx_inclusion(&claim, leaves[0], 1, 5, &paths[0]).is_err());
-        // NOTE: `tx_count` is only checked against path depth. 5 and 6 leaves
-        // share depth 3, so a count of 6 still verifies here. Callers MUST take
-        // `tx_count` from a committed field, not from the prover (see SECURITY.md).
+        // Tampered leaf, wrong index, wrong count, and a count substituted to
+        // another value with the same Merkle depth all fail closed.
+        assert!(
+            verify_bleep_tx_inclusion(&claim, [0xee; 32], 0, 5, &paths[0], &signature_hashes,)
+                .is_err()
+        );
+        assert!(
+            verify_bleep_tx_inclusion(&claim, leaves[0], 1, 5, &paths[0], &signature_hashes,)
+                .is_err()
+        );
+        assert!(
+            verify_bleep_tx_inclusion(&claim, leaves[0], 0, 6, &paths[0], &signature_hashes,)
+                .is_err()
+        );
         // Single-leaf block: empty path, root == leaf.
         let (root1, _) = bleep_merkle(&[leaves[0]]);
-        let claim1 = bleep_claim(11, "prev", &root1);
-        assert!(verify_bleep_tx_inclusion(&claim1, leaves[0], 0, 1, &[]).is_ok());
+        let mut claim1 = bleep_claim(11, "prev", &root1);
+        claim1.sig_commitment_root =
+            bleep_crypto::merkle_commitment::merkle_root_from_hashes(&signature_hashes[..1])
+                .unwrap();
+        claim1.block_hash = claim1.compute_block_hash();
+        assert!(
+            verify_bleep_tx_inclusion(&claim1, leaves[0], 0, 1, &[], &signature_hashes[..1],)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn bleep_tx_inclusion_rejects_duplicate_last_count_alias() {
+        // Five transaction leaves and six leaves whose sixth is a duplicate
+        // of the fifth have the same duplicate-last root and paths. The
+        // signature commitment must not provide a second, padding-based alias.
+        let leaves: Vec<[u8; 32]> = (0..5u8).map(|i| Sha3_256::digest([i]).into()).collect();
+        let signature_hashes: Vec<[u8; 32]> = (0..5u8)
+            .map(|i| bleep_crypto::merkle_hash_leaf(&[i + 40]))
+            .collect();
+        let (root, paths) = bleep_merkle(&leaves);
+        let mut claim = bleep_claim(12, "prev", &root);
+        claim.sig_commitment_root =
+            bleep_crypto::merkle_commitment::merkle_root_from_hashes(&signature_hashes).unwrap();
+        claim.block_hash = claim.compute_block_hash();
+        assert!(
+            verify_bleep_tx_inclusion(&claim, leaves[0], 0, 5, &paths[0], &signature_hashes,)
+                .is_ok()
+        );
+
+        let mut six_leaves = leaves.clone();
+        six_leaves.push(leaves[4]);
+        let (six_root, six_paths) = bleep_merkle(&six_leaves);
+        assert_eq!(root, six_root);
+        assert_eq!(paths[0], six_paths[0]);
+
+        let mut aliased_signatures = signature_hashes.clone();
+        aliased_signatures.push(bleep_crypto::merkle_empty_leaf());
+        assert_eq!(
+            bleep_crypto::merkle_commitment::merkle_root_from_hashes(&signature_hashes),
+            bleep_crypto::merkle_commitment::merkle_root_from_hashes(&aliased_signatures)
+        );
+        let error =
+            verify_bleep_tx_inclusion(&claim, leaves[0], 0, 6, &six_paths[0], &aliased_signatures)
+                .unwrap_err();
+        assert!(matches!(
+            error,
+            VerificationError::InclusionProofFailed(message)
+                if message.contains("padding leaf")
+        ));
     }
 
     #[test]
@@ -1473,6 +1908,7 @@ mod tests {
             leaf_index: 0,
             tx_count: 1,
             path: vec![],
+            signature_hashes: vec![[0u8; 32]],
             finality: BleepFinalityClaim {
                 header: bleep_claim,
                 finalized_epoch: 3,
