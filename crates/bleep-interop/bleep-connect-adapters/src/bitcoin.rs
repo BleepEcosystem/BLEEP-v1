@@ -27,7 +27,8 @@
 //!   mandatory and must be a real mainnet/testnet block.
 //! * Neither `nBits` policy limits nor the BIP9/BIP8 signalling rules are
 //!   enforced. Operators must anchor at a height they have independently
-//!   verified, and keep the anchor recent (see `docs/connect/PROTOCOL.md`).
+//!   verified, and keep the anchor recent (see
+//!   `docs/bleep-connect-architecture.md`).
 //! * Witness commitment (`witness_root`) is not checked against the coinbase;
 //!   inclusion is proven for the transaction id, which is what settlement needs.
 
@@ -41,7 +42,7 @@ use crate::verification::{
 
 /// Bitcoin network a verifier is bound to (used for diagnostics only; the
 /// checkpoint is what binds trust).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BitcoinNetwork {
     Mainnet,
     Testnet,
@@ -61,7 +62,7 @@ impl BitcoinNetwork {
 }
 
 /// A block the verifier already trusts, and from which header chains must start.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BitcoinCheckpoint {
     pub height: u64,
     /// Header hash in internal (little-endian) byte order, i.e. `SHA256d` of the
@@ -70,21 +71,53 @@ pub struct BitcoinCheckpoint {
 }
 
 /// Verifier configuration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BitcoinChainConfig {
     pub network: BitcoinNetwork,
     /// Blocks that must be buried on top of the settlement block.
     pub min_confirmations: u64,
+    /// Operator-trusted sync checkpoint at the start of the proof.
     pub checkpoint: BitcoinCheckpoint,
+    /// Operator-trusted head at the end of the proof. Without it the verifier
+    /// is intentionally unconfigured and all live inclusion proofs fail.
+    pub trusted_head: Option<BitcoinCheckpoint>,
 }
 
 impl BitcoinChainConfig {
+    /// Validate the operator trust policy before installing this verifier.
+    pub fn validate(&self) -> VerificationResult<()> {
+        if self.min_confirmations == 0 {
+            return Err(VerificationError::InsufficientFinality {
+                required: 1,
+                actual: 0,
+            });
+        }
+        let head = self.trusted_head.ok_or_else(|| {
+            VerificationError::InvalidFinalityCertificate(
+                "Bitcoin SPV requires an operator-trusted head checkpoint".into(),
+            )
+        })?;
+        if head.height < self.checkpoint.height {
+            return Err(VerificationError::InvalidFinalityCertificate(
+                "Bitcoin trusted head predates the sync checkpoint".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Add the independent trusted head required for a live SPV proof.
+    pub fn with_trusted_head(mut self, head: BitcoinCheckpoint) -> Self {
+        self.trusted_head = Some(head);
+        self
+    }
+
     /// Mainnet default: six confirmations, anchored at the given checkpoint.
     pub fn mainnet(checkpoint: BitcoinCheckpoint) -> Self {
         Self {
             network: BitcoinNetwork::Mainnet,
             min_confirmations: 6,
             checkpoint,
+            trusted_head: None,
         }
     }
 
@@ -98,12 +131,13 @@ impl BitcoinChainConfig {
             network,
             min_confirmations: n,
             checkpoint,
+            trusted_head: None,
         }
     }
 }
 
 /// A Bitcoin block header (the 80-byte serialisation).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BitcoinHeader {
     pub version: i32,
     pub prev_block: [u8; 32],
@@ -318,19 +352,83 @@ impl BitcoinSourceVerifier {
         Ok(())
     }
 
-    /// Verify a Merkle inclusion proof against a header, enforcing
-    /// proof-of-work on the header itself.
+    /// Verify an anchored header chain. The first header must hash to the
+    /// operator-supplied checkpoint; linkage and proof-of-work alone are not
+    /// enough to establish trust in a foreign chain.
+    fn verify_anchored_headers(&self, headers: &[BitcoinHeader]) -> VerificationResult<()> {
+        self.config.validate()?;
+        let head = self.config.trusted_head.ok_or_else(|| {
+            VerificationError::InvalidFinalityCertificate(
+                "Bitcoin SPV requires an operator-trusted head checkpoint".into(),
+            )
+        })?;
+        let first = headers
+            .first()
+            .ok_or_else(|| VerificationError::Malformed("empty header chain".into()))?;
+        let last = headers
+            .last()
+            .ok_or_else(|| VerificationError::Malformed("empty header chain".into()))?;
+        if first.hash() != self.config.checkpoint.block_hash {
+            return Err(VerificationError::BrokenHeaderChain(format!(
+                "header chain does not start at the configured {} checkpoint (height {})",
+                self.config.network.name(),
+                self.config.checkpoint.height
+            )));
+        }
+        if last.hash() != head.block_hash {
+            return Err(VerificationError::BrokenHeaderChain(
+                "header chain does not end at the operator-trusted head checkpoint".into(),
+            ));
+        }
+        let expected_len = head
+            .height
+            .checked_sub(self.config.checkpoint.height)
+            .and_then(|distance| distance.checked_add(1))
+            .ok_or_else(|| {
+                VerificationError::BrokenHeaderChain("Bitcoin checkpoint height overflow".into())
+            })?;
+        let actual_len = u64::try_from(headers.len()).map_err(|_| {
+            VerificationError::BrokenHeaderChain("Bitcoin header chain is too long".into())
+        })?;
+        if actual_len != expected_len {
+            return Err(VerificationError::BrokenHeaderChain(format!(
+                "Bitcoin header chain length {} does not match checkpoint distance {expected_len}",
+                actual_len
+            )));
+        }
+        self.verify_linkage_and_pow(headers)
+    }
+
+    /// Verify transaction inclusion and confirmation finality against one
+    /// anchored chain. `headers` starts at the trusted checkpoint and ends at
+    /// the observed head; `header_index` selects the transaction's block.
+    /// Consequently the number of headers after (and including) that block is
+    /// the confirmation count, and a caller cannot substitute an unrelated
+    /// head height or an unanchored header.
     pub fn verify_inclusion(
         &self,
-        header: &BitcoinHeader,
+        headers: &[BitcoinHeader],
+        header_index: usize,
         txid: [u8; 32],
         index: u32,
         branch: &[[u8; 32]],
     ) -> VerificationResult<()> {
+        self.config.validate()?;
+        self.verify_anchored_headers(headers)?;
+        let header = headers.get(header_index).ok_or_else(|| {
+            VerificationError::Malformed("inclusion header index is outside the chain".into())
+        })?;
         if !header.has_valid_pow() {
             return Err(VerificationError::BrokenHeaderChain(
                 "inclusion header does not meet its proof-of-work target".into(),
             ));
+        }
+        let confirmations = headers.len() - header_index;
+        if confirmations < self.config.min_confirmations as usize {
+            return Err(VerificationError::InsufficientFinality {
+                required: self.config.min_confirmations,
+                actual: confirmations as u64,
+            });
         }
         verify_merkle_branch(txid, index, branch, header.merkle_root)
     }
@@ -339,6 +437,10 @@ impl BitcoinSourceVerifier {
 impl SourceChainVerifier for BitcoinSourceVerifier {
     fn chain_id(&self) -> ChainId {
         ChainId::Bitcoin
+    }
+
+    fn is_configured(&self) -> bool {
+        self.config.trusted_head.is_some()
     }
 
     fn security_assumptions(&self) -> &'static str {
@@ -367,47 +469,34 @@ impl SourceChainVerifier for BitcoinSourceVerifier {
                 }
             }
         }
-        // Anchoring: the chain must start at the trusted checkpoint, otherwise a
-        // valid-looking chain from an unrelated fork would be accepted.
-        let first = bitcoin_headers
-            .first()
-            .ok_or_else(|| VerificationError::Malformed("empty header chain".into()))?;
-        if first.hash() != self.config.checkpoint.block_hash {
-            return Err(VerificationError::BrokenHeaderChain(format!(
-                "header chain does not start at the configured {} checkpoint (height {})",
-                self.config.network.name(),
-                self.config.checkpoint.height
-            )));
-        }
-        self.verify_linkage_and_pow(&bitcoin_headers)
+        self.verify_anchored_headers(&bitcoin_headers)
     }
 
     fn verify_tx_inclusion(&self, proof: &TxInclusionProof) -> VerificationResult<()> {
         match proof {
             TxInclusionProof::Bitcoin {
-                header,
+                headers,
+                header_index,
                 txid,
                 tx_index,
                 branch,
-            } => self.verify_inclusion(header, *txid, *tx_index, branch),
-            TxInclusionProof::Evm { .. } => Err(VerificationError::Malformed(
-                "EVM inclusion proof passed to Bitcoin verifier".into(),
-            )),
+            } => self.verify_inclusion(headers, *header_index, *txid, *tx_index, branch),
+            TxInclusionProof::Evm { .. } | TxInclusionProof::EvmAnchored { .. } => {
+                Err(VerificationError::Malformed(
+                    "EVM inclusion proof passed to Bitcoin verifier".into(),
+                ))
+            }
             TxInclusionProof::Bleep { .. } => Err(VerificationError::Malformed(
                 "BLEEP inclusion proof passed to Bitcoin verifier".into(),
             )),
         }
     }
 
-    fn verify_finality(&self, block_number: u64, head_number: u64) -> VerificationResult<()> {
-        let confirmations = head_number.saturating_sub(block_number).saturating_add(1);
-        if head_number < block_number || confirmations < self.config.min_confirmations {
-            return Err(VerificationError::InsufficientFinality {
-                required: self.config.min_confirmations,
-                actual: confirmations,
-            });
-        }
-        Ok(())
+    fn verify_finality(&self, _block_number: u64, _head_number: u64) -> VerificationResult<()> {
+        Err(VerificationError::InvalidFinalityCertificate(
+            "Bitcoin finality requires an anchored proof ending at a trusted head checkpoint; height/depth alone is insufficient"
+                .into(),
+        ))
     }
 }
 
@@ -475,7 +564,11 @@ mod tests {
                 block_hash: genesis.hash(),
             },
             3,
-        );
+        )
+        .with_trusted_head(BitcoinCheckpoint {
+            height: 102,
+            block_hash: b2.hash(),
+        });
         (BitcoinSourceVerifier::new(config), vec![genesis, b1, b2])
     }
 
@@ -556,73 +649,104 @@ mod tests {
     }
 
     #[test]
-    fn merkle_inclusion_accepts_valid_branch_and_rejects_tampering() {
+    fn merkle_inclusion_requires_an_anchored_final_chain() {
         let ids = txids();
-        let root = merkle_root(&ids).unwrap();
-        let header = mine([0u8; 32], root, 1_700_000_000);
-        let (verifier, _) = verifier_with_chain();
+        let (verifier, chain) = verifier_with_chain();
 
         for index in 0..ids.len() {
             let branch = branch_for(&ids, index);
             verifier
-                .verify_inclusion(&header, ids[index], index as u32, &branch)
+                .verify_inclusion(&chain, 0, ids[index], index as u32, &branch)
                 .unwrap();
         }
+
+        // A valid branch under an unrelated header is not enough: the chain
+        // must begin at the configured checkpoint.
+        let unrelated = mine([0u8; 32], merkle_root(&ids).unwrap(), 1_700_000_001);
+        assert!(matches!(
+            verifier.verify_inclusion(&[unrelated], 0, ids[0], 0, &branch_for(&ids, 0)),
+            Err(VerificationError::BrokenHeaderChain(_))
+        ));
 
         // Wrong leaf.
         let branch = branch_for(&ids, 1);
         assert!(matches!(
-            verifier.verify_inclusion(&header, ids[2], 1, &branch),
+            verifier.verify_inclusion(&chain, 0, ids[2], 1, &branch),
             Err(VerificationError::InclusionProofFailed(_))
         ));
         // Wrong index (sibling order flips).
-        let branch = branch_for(&ids, 1);
         assert!(matches!(
-            verifier.verify_inclusion(&header, ids[1], 0, &branch),
+            verifier.verify_inclusion(&chain, 0, ids[1], 0, &branch_for(&ids, 1)),
             Err(VerificationError::InclusionProofFailed(_))
         ));
         // Tampered branch.
         let mut branch = branch_for(&ids, 2);
         branch[0] = [0x99u8; 32];
         assert!(matches!(
-            verifier.verify_inclusion(&header, ids[2], 2, &branch),
+            verifier.verify_inclusion(&chain, 0, ids[2], 2, &branch),
             Err(VerificationError::InclusionProofFailed(_))
         ));
-        // Header that does not meet its own target cannot carry an inclusion.
-        let mut weak = header;
-        weak.bits = 0x1d00_ffff;
+        // The inclusion block must have the configured number of confirmations.
         assert!(matches!(
-            verifier.verify_inclusion(&weak, ids[0], 0, &branch_for(&ids, 0)),
-            Err(VerificationError::BrokenHeaderChain(_))
+            verifier.verify_inclusion(&chain, 2, ids[0], 0, &branch_for(&ids, 0)),
+            Err(VerificationError::InsufficientFinality { .. })
         ));
+        assert!(verifier
+            .verify_inclusion(&chain[..2], 1, ids[0], 0, &branch_for(&ids, 0))
+            .is_err());
     }
 
     #[test]
     fn inclusion_proof_variant_is_routed_and_mismatches_fail_closed() {
         let ids = txids();
-        let header = mine([0u8; 32], merkle_root(&ids).unwrap(), 1_700_000_000);
-        let (verifier, _) = verifier_with_chain();
-
+        let (verifier, chain) = verifier_with_chain();
         let proof = TxInclusionProof::Bitcoin {
-            header,
+            headers: chain,
+            header_index: 0,
             txid: ids[1],
             tx_index: 1,
             branch: branch_for(&ids, 1),
         };
         verifier.verify_tx_inclusion(&proof).unwrap();
+
+        let unanchored = TxInclusionProof::Bitcoin {
+            headers: vec![mine([0u8; 32], merkle_root(&ids).unwrap(), 1_700_000_000)],
+            header_index: 0,
+            txid: ids[1],
+            tx_index: 1,
+            branch: branch_for(&ids, 1),
+        };
+        assert!(verifier.verify_tx_inclusion(&unanchored).is_err());
     }
 
     #[test]
-    fn confirmation_depth_is_enforced() {
+    fn height_only_finality_is_not_accepted() {
         let (verifier, _) = verifier_with_chain(); // min_confirmations = 3
-        assert!(verifier.verify_finality(105, 107).is_ok());
+                                                   // Confirmation depth is enforced inside the anchored inclusion proof;
+                                                   // a pair of caller-supplied heights is not finality evidence.
+        assert!(verifier.verify_finality(105, 107).is_err());
+        assert!(verifier.verify_finality(105, 106).is_err());
+        assert!(verifier.verify_finality(200, 100).is_err());
+    }
+
+    #[test]
+    fn fabricated_suffix_cannot_replace_the_trusted_head() {
+        let (verifier, chain) = verifier_with_chain();
+        let ids = txids();
+        let root = merkle_root(&ids).unwrap();
+        let mut forged = chain.clone();
+        forged[2] = mine(chain[1].hash(), root, chain[2].time + 1);
+        assert!(forged[2].has_valid_pow());
+        let proof = TxInclusionProof::Bitcoin {
+            headers: forged,
+            header_index: 0,
+            txid: ids[0],
+            tx_index: 0,
+            branch: branch_for(&ids, 0),
+        };
         assert!(matches!(
-            verifier.verify_finality(105, 106),
-            Err(VerificationError::InsufficientFinality { .. })
-        ));
-        assert!(matches!(
-            verifier.verify_finality(200, 100),
-            Err(VerificationError::InsufficientFinality { .. })
+            verifier.verify_tx_inclusion(&proof),
+            Err(VerificationError::BrokenHeaderChain(_))
         ));
     }
 

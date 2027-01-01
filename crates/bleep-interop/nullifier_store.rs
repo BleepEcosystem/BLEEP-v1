@@ -20,7 +20,11 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use rocksdb::{ColumnFamilyDescriptor, Options, WriteBatch, DB};
+use bleep_connect_types::{BleepConnectError, BleepConnectResult};
+use rocksdb::{
+    ColumnFamilyDescriptor, Options, TransactionDB, TransactionDBOptions, TransactionOptions,
+    WriteOptions,
+};
 
 /// Name of the RocksDB column family used for nullifier storage.
 pub const CF_NULLIFIERS: &str = "nullifier_store";
@@ -56,7 +60,7 @@ impl std::error::Error for NullifierError {}
 /// (via `Arc`) across all components that submit L3 bridge proofs.
 #[derive(Clone)]
 pub struct GlobalNullifierSet {
-    db: Arc<DB>,
+    db: Arc<TransactionDB>,
 }
 
 impl std::fmt::Debug for GlobalNullifierSet {
@@ -77,8 +81,9 @@ impl GlobalNullifierSet {
         opts.create_missing_column_families(true);
 
         let cf_desc = ColumnFamilyDescriptor::new(CF_NULLIFIERS, Options::default());
+        let transaction_opts = TransactionDBOptions::default();
 
-        let db = DB::open_cf_descriptors(&opts, path, vec![cf_desc])
+        let db = TransactionDB::open_cf_descriptors(&opts, &transaction_opts, path, vec![cf_desc])
             .map_err(|e| NullifierError::Store(e.to_string()))?;
 
         log::info!("[NullifierStore] Opened RocksDB at CF '{}'", CF_NULLIFIERS);
@@ -112,23 +117,25 @@ impl GlobalNullifierSet {
             .db
             .cf_handle(CF_NULLIFIERS)
             .ok_or_else(|| NullifierError::Store("nullifier_store CF missing".into()))?;
+        let mut write_opts = WriteOptions::default();
+        write_opts.set_sync(true);
+        let transaction = self
+            .db
+            .transaction_opt(&write_opts, &TransactionOptions::default());
 
-        // Check first — RocksDB point-lookup is O(1) in the bloom filter.
-        match self.db.get_cf(&cf, nullifier) {
+        // `get_for_update` takes the RocksDB transaction lock for this key.
+        // The existence check, sentinel write, and synchronous commit therefore
+        // form one compare-and-spend operation across threads and processes.
+        match transaction.get_for_update_cf(&cf, nullifier, true) {
             Ok(Some(_)) => return Err(NullifierError::AlreadySpent(nullifier)),
             Ok(None) => {}
             Err(e) => return Err(NullifierError::Store(e.to_string())),
         }
-
-        // Write the sentinel value atomically.
-        let mut batch = WriteBatch::default();
-        batch.put_cf(&cf, nullifier, b"1");
-
-        let mut write_opts = rocksdb::WriteOptions::default();
-        write_opts.set_sync(true);
-
-        self.db
-            .write_opt(batch, &write_opts)
+        transaction
+            .put_cf(&cf, nullifier, b"1")
+            .map_err(|e| NullifierError::Store(e.to_string()))?;
+        transaction
+            .commit()
             .map_err(|e| NullifierError::Store(e.to_string()))?;
 
         log::debug!(
@@ -161,6 +168,35 @@ impl GlobalNullifierSet {
     /// Returns `true` if no nullifiers have been recorded yet.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+impl bleep_connect_layer4_instant::NullifierSet for GlobalNullifierSet {
+    fn try_spend(&self, nullifier: [u8; 32]) -> bool {
+        self.spend(nullifier).is_ok()
+    }
+
+    fn is_spent(&self, nullifier: &[u8; 32]) -> bool {
+        GlobalNullifierSet::is_spent(self, nullifier)
+    }
+
+    fn try_spend_checked(&self, nullifier: [u8; 32]) -> BleepConnectResult<bool> {
+        match self.spend(nullifier) {
+            Ok(()) => Ok(true),
+            Err(NullifierError::AlreadySpent(_)) => Ok(false),
+            Err(NullifierError::Store(message)) => Err(BleepConnectError::DatabaseError(message)),
+        }
+    }
+
+    fn is_spent_checked(&self, nullifier: &[u8; 32]) -> BleepConnectResult<bool> {
+        let cf = self
+            .db
+            .cf_handle(CF_NULLIFIERS)
+            .ok_or_else(|| BleepConnectError::DatabaseError("nullifier_store CF missing".into()))?;
+        self.db
+            .get_cf(&cf, nullifier)
+            .map(|value| value.is_some())
+            .map_err(|error| BleepConnectError::DatabaseError(error.to_string()))
     }
 }
 
@@ -236,5 +272,45 @@ mod tests {
         ns.spend([0x11; 32]).unwrap();
         // The clone should see the same spent nullifier.
         assert!(ns2.is_spent(&[0x11; 32]));
+    }
+
+    #[test]
+    fn concurrent_clones_have_exactly_one_spender() {
+        let ns = store();
+        let nullifier = [0x77; 32];
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let clone = ns.clone();
+            handles.push(std::thread::spawn(move || clone.spend(nullifier)));
+        }
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert!(results.iter().all(|result| {
+            result.is_ok() || matches!(result, Err(NullifierError::AlreadySpent(_)))
+        }));
+    }
+
+    #[test]
+    fn spent_nullifier_survives_reopen() {
+        let path = std::env::temp_dir().join(format!(
+            "bleep-nullifier-reopen-{}-{}",
+            std::process::id(),
+            rand_suffix()
+        ));
+        {
+            let ns = GlobalNullifierSet::open(&path).unwrap();
+            ns.spend([0x88; 32]).unwrap();
+        }
+        let reopened = GlobalNullifierSet::open(&path).unwrap();
+        assert!(reopened.is_spent(&[0x88; 32]));
+        assert!(matches!(
+            reopened.spend([0x88; 32]),
+            Err(NullifierError::AlreadySpent(_))
+        ));
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(path);
     }
 }

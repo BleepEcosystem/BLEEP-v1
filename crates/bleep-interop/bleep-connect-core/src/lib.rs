@@ -55,15 +55,17 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 use tracing::{info, warn};
 
-use bleep_connect_adapters::verification::TxInclusionProof;
-use bleep_connect_adapters::AdapterRegistry;
+use bleep_connect_adapters::verification::{
+    BleepCommitteeSnapshot, EvmChainConfig, EvmCheckpoint, TxInclusionProof,
+};
+use bleep_connect_adapters::{AdapterRegistry, BitcoinChainConfig};
 use bleep_connect_commitment_chain::{CommitmentChain, Validator};
 use bleep_connect_crypto::ClassicalKeyPair;
 use bleep_connect_layer1_social::{Layer1Social, RegisteredVoter};
 use bleep_connect_layer2_fullnode::Layer2FullNode;
 use bleep_connect_layer3_zkproof::{Layer3ZKProof, ProofInput};
-use bleep_connect_layer4_instant::Layer4Instant;
 pub use bleep_connect_layer4_instant::{EscrowVerifier, VerifiedEscrow};
+use bleep_connect_layer4_instant::{Layer4Instant, NullifierSet};
 use bleep_connect_types::{
     AssetId, AssetRegistry, AssetRepresentation, BackingModel, BleepConnectError,
     BleepConnectResult, CanonicalAsset, ChainId, ConnectMessage, ExecutorProfile, InstantIntent,
@@ -348,6 +350,25 @@ impl BleepConnectOrchestrator {
         store_override: Option<Arc<dyn ConnectStore>>,
         auth_override: Option<Arc<DefaultMessageAuthVerifier>>,
     ) -> BleepConnectResult<Self> {
+        Self::new_inner_with_nullifiers(
+            config,
+            validator_keypair,
+            escrow_verifier,
+            store_override,
+            auth_override,
+            None,
+        )
+        .await
+    }
+
+    async fn new_inner_with_nullifiers(
+        config: BleepConnectConfig,
+        validator_keypair: ClassicalKeyPair,
+        escrow_verifier: Option<Arc<dyn EscrowVerifier>>,
+        store_override: Option<Arc<dyn ConnectStore>>,
+        auth_override: Option<Arc<DefaultMessageAuthVerifier>>,
+        nullifiers_override: Option<Arc<dyn NullifierSet>>,
+    ) -> BleepConnectResult<Self> {
         std::fs::create_dir_all(&config.data_directory)
             .map_err(|e| BleepConnectError::DatabaseError(e.to_string()))?;
 
@@ -361,19 +382,6 @@ impl BleepConnectOrchestrator {
             initial_validators,
         )?);
 
-        let layer4 = Arc::new(Layer4Instant::new_with_escrow_verifier(
-            commitment_chain.clone(),
-            escrow_verifier,
-        ));
-        let layer3 = Arc::new(Layer3ZKProof::new(commitment_chain.clone())?);
-        let layer2 = if config.enable_layer2 {
-            Some(Arc::new(Layer2FullNode::new(commitment_chain.clone())))
-        } else {
-            None
-        };
-        let layer1 = Arc::new(Layer1Social::new(commitment_chain.clone()));
-        let adapters = Arc::new(AdapterRegistry::new());
-
         // ── Persistent engines ─────────────────────────────────────────
         // Default: RocksDB under the data directory with sync writes.
         // Storage failures abort startup (§19.9) — never silently fall
@@ -384,6 +392,26 @@ impl BleepConnectOrchestrator {
                 &config.data_directory.join("connect_store"),
             )?),
         };
+        let layer4 = Arc::new(Layer4Instant::new_with_verifier_nullifiers_and_store(
+            commitment_chain.clone(),
+            escrow_verifier,
+            nullifiers_override,
+            Arc::new(crate::store::ConnectLayer4StateStore::new(store.clone())),
+        )?);
+        // Orchestrator construction is the production trust boundary: an
+        // execution proof must have a registered SPHINCS+ key. Direct
+        // Layer4Instant construction retains its explicit legacy mode for
+        // compatibility, but node/orchestrator deployments fail closed.
+        layer4.set_require_execution_signatures(true);
+        layer4.recover_pending_settlements().await?;
+        let layer3 = Arc::new(Layer3ZKProof::new(commitment_chain.clone())?);
+        let layer2 = if config.enable_layer2 {
+            Some(Arc::new(Layer2FullNode::new(commitment_chain.clone())))
+        } else {
+            None
+        };
+        let layer1 = Arc::new(Layer1Social::new(commitment_chain.clone()));
+        let adapters = Arc::new(AdapterRegistry::new());
         let message_auth =
             auth_override.unwrap_or_else(|| Arc::new(DefaultMessageAuthVerifier::new()));
 
@@ -391,7 +419,7 @@ impl BleepConnectOrchestrator {
         let messages = Arc::new(MessageEngine::new(
             store.clone(),
             message_auth.clone() as Arc<dyn MessageAuthVerifier>,
-        ));
+        )?);
         let verification = Arc::new(VerificationEngine::with_defaults(monitor.clone()));
         let assets = Arc::new(
             AssetLedger::new(store.clone(), default_asset_registry()).with_monitor(monitor.clone()),
@@ -494,6 +522,11 @@ impl BleepConnectOrchestrator {
     /// ledger (best-effort accounting overlay: Layer-4 escrow
     /// verification is the authoritative gate).
     pub async fn submit_intent(&self, intent: InstantIntent) -> BleepConnectResult<[u8; 32]> {
+        let admitted_at = now();
+        self.verification
+            .ensure_admitted(intent.source_chain, admitted_at)?;
+        self.verification
+            .ensure_admitted(intent.dest_chain, admitted_at)?;
         if self.is_paused().await {
             return Err(BleepConnectError::InternalError(
                 "Protocol is paused by governance".into(),
@@ -617,6 +650,13 @@ impl BleepConnectOrchestrator {
         // Fetch the intent BEFORE settlement (records are retained, but
         // fetching first is robust regardless of pool policy).
         let intent_opt = self.layer4.get_intent(&intent_id);
+        if let Some(intent) = &intent_opt {
+            let admitted_at = now();
+            self.verification
+                .ensure_admitted(intent.source_chain, admitted_at)?;
+            self.verification
+                .ensure_admitted(intent.dest_chain, admitted_at)?;
+        }
         let dest_tx_hash_str = proof.dest_tx_hash.clone();
         let dest_amount = proof.dest_amount_delivered;
         let executor_sig = proof.executor_signature.clone();
@@ -699,8 +739,17 @@ impl BleepConnectOrchestrator {
     }
 
     /// Register an executor with the protocol.
-    pub fn register_executor(&self, profile: ExecutorProfile) {
-        self.layer4.register_executor(profile);
+    pub fn register_executor(&self, profile: ExecutorProfile) -> BleepConnectResult<()> {
+        self.layer4.register_executor(profile)
+    }
+
+    /// Atomically persist an executor profile and its proof-signing key.
+    pub fn register_executor_with_key(
+        &self,
+        profile: ExecutorProfile,
+        public_key: Vec<u8>,
+    ) -> BleepConnectResult<()> {
+        self.layer4.register_executor_with_key(profile, public_key)
     }
 
     /// Start any background tasks not already launched in `new()`.
@@ -724,6 +773,11 @@ impl BleepConnectOrchestrator {
     /// (`verify_message_source`) before the message can be queued and
     /// executed — submission alone never implies source truth.
     pub async fn submit_message(&self, message: ConnectMessage) -> BleepConnectResult<[u8; 32]> {
+        let admitted_at = now();
+        self.verification
+            .ensure_admitted(message.source_chain, admitted_at)?;
+        self.verification
+            .ensure_admitted(message.dest_chain, admitted_at)?;
         if self.is_paused().await {
             return Err(BleepConnectError::InternalError(
                 "Protocol is paused by governance".into(),
@@ -748,9 +802,30 @@ impl BleepConnectOrchestrator {
             .messages
             .get(message_id)
             .ok_or_else(|| BleepConnectError::InternalError("unknown message id".into()))?;
+        let source_tx = record.message.source_tx_hash().map_err(|error| {
+            BleepConnectError::ProofVerificationFailed(format!(
+                "invalid persisted source transaction reference: {error}"
+            ))
+        })?;
+        if source_tx != proof.transaction_id() {
+            return Err(BleepConnectError::ProofVerificationFailed(format!(
+                "source transaction reference {} does not match proof transaction {}",
+                record.message.source_tx_ref,
+                proof.transaction_id_hex()
+            )));
+        }
+        self.verification
+            .ensure_admitted(record.message.source_chain, now())?;
         self.verification
             .verify_tx_inclusion(record.message.source_chain, proof, now())?;
         self.messages.mark_verified(message_id, now())
+    }
+
+    /// Queue a message only after the orchestrator has verified its source.
+    /// The message state machine remains the final guard: `Authenticated`
+    /// cannot skip directly to `Queued`.
+    pub fn queue_message(&self, message_id: &[u8; 32]) -> BleepConnectResult<()> {
+        self.messages.queue(message_id, now())
     }
 
     /// Finality-depth check honouring governance overrides (§12).
@@ -775,6 +850,31 @@ impl BleepConnectOrchestrator {
         }
         self.verification
             .verify_finality(chain, block_number, head_number, now())
+    }
+
+    /// Coordinate a durable relayer lease claim with the message engine.
+    /// Lease takeover is authorised by the registry before the message
+    /// claimant is replaced; a failed message update restores the previous
+    /// durable claim instead of leaving the two engines inconsistent.
+    pub fn claim_message(
+        &self,
+        message_id: [u8; 32],
+        relayer_id: &str,
+        now: u64,
+    ) -> BleepConnectResult<crate::relayers::ClaimOutcome> {
+        self.relayers.claim_message_coordinated(
+            self.messages.as_ref(),
+            message_id,
+            relayer_id,
+            crate::relayers::DEFAULT_RELAYER_CLAIM_LEASE_SECS,
+            now,
+            |record, outcome| match outcome {
+                crate::relayers::ClaimOutcome::Takeover => {
+                    MessageEngine::apply_claim_takeover(record, relayer_id, now)
+                }
+                _ => MessageEngine::apply_claim(record, relayer_id, now),
+            },
+        )
     }
 
     /// Acknowledge an executed message from the destination side.
@@ -1084,6 +1184,10 @@ pub struct BleepConnectBuilder {
     escrow_verifier: Option<Arc<dyn EscrowVerifier>>,
     store: Option<Arc<dyn ConnectStore>>,
     message_auth: Option<Arc<DefaultMessageAuthVerifier>>,
+    nullifiers: Option<Arc<dyn NullifierSet>>,
+    bitcoin_config: Option<BitcoinChainConfig>,
+    bleep_committee: Option<BleepCommitteeSnapshot>,
+    evm_configs: HashMap<ChainId, (EvmChainConfig, EvmCheckpoint, EvmCheckpoint)>,
 }
 
 impl BleepConnectBuilder {
@@ -1093,6 +1197,10 @@ impl BleepConnectBuilder {
             escrow_verifier: None,
             store: None,
             message_auth: None,
+            nullifiers: None,
+            bitcoin_config: None,
+            bleep_committee: None,
+            evm_configs: HashMap::new(),
         }
     }
 
@@ -1103,6 +1211,10 @@ impl BleepConnectBuilder {
             escrow_verifier: None,
             store: None,
             message_auth: None,
+            nullifiers: None,
+            bitcoin_config: None,
+            bleep_committee: None,
+            evm_configs: HashMap::new(),
         }
     }
 
@@ -1133,18 +1245,90 @@ impl BleepConnectBuilder {
         self
     }
 
+    /// Inject the durable settlement-nullifier set used by Layer 4. The node
+    /// supplies its RocksDB-backed implementation; tests may explicitly use
+    /// the in-memory implementation.
+    pub fn with_nullifiers(mut self, nullifiers: Arc<dyn NullifierSet>) -> Self {
+        self.nullifiers = Some(nullifiers);
+        self
+    }
+
+    /// Install an operator-supplied Bitcoin checkpoint and confirmation
+    /// policy. No checkpoint is synthesized or downloaded by the builder.
+    pub fn with_bitcoin_config(mut self, config: BitcoinChainConfig) -> Self {
+        self.bitcoin_config = Some(config);
+        self
+    }
+
+    /// Install a trusted, ordered BLEEP committee snapshot for one epoch.
+    /// Historical epochs require their own snapshot; the active validator
+    /// registry is deliberately not a substitute.
+    pub fn with_bleep_committee(mut self, committee: BleepCommitteeSnapshot) -> Self {
+        self.bleep_committee = Some(committee);
+        self
+    }
+
+    /// Install an EVM network configuration with both the trusted sync
+    /// checkpoint and the operator-trusted finalized checkpoint. Repeating a
+    /// chain replaces the prior explicit trust input.
+    pub fn with_evm_config(
+        mut self,
+        config: EvmChainConfig,
+        checkpoint: EvmCheckpoint,
+        finalized_checkpoint: EvmCheckpoint,
+    ) -> Self {
+        self.evm_configs
+            .insert(config.chain, (config, checkpoint, finalized_checkpoint));
+        self
+    }
+
     pub async fn build(
         self,
         keypair: ClassicalKeyPair,
     ) -> BleepConnectResult<Arc<BleepConnectOrchestrator>> {
-        let orchestrator = BleepConnectOrchestrator::new_inner(
+        let bitcoin_config = self.bitcoin_config.clone();
+        let bleep_committee = self.bleep_committee.clone();
+        let evm_configs = self.evm_configs.clone();
+        let nullifiers = self.nullifiers.clone();
+        let orchestrator = BleepConnectOrchestrator::new_inner_with_nullifiers(
             self.config,
             keypair,
             self.escrow_verifier,
             self.store,
             self.message_auth,
+            nullifiers,
         )
         .await?;
+        for (config, checkpoint, finalized_checkpoint) in evm_configs.into_values() {
+            orchestrator
+                .verification
+                .with_evm_config(config, checkpoint, finalized_checkpoint)
+                .map_err(|error| {
+                    BleepConnectError::ProofVerificationFailed(format!(
+                        "invalid EVM verifier configuration: {error}"
+                    ))
+                })?;
+        }
+        if let Some(config) = bitcoin_config {
+            orchestrator
+                .verification
+                .with_bitcoin_config(config)
+                .map_err(|error| {
+                    BleepConnectError::ProofVerificationFailed(format!(
+                        "invalid Bitcoin SPV configuration: {error}"
+                    ))
+                })?;
+        }
+        if let Some(committee) = bleep_committee {
+            orchestrator
+                .verification
+                .with_bleep_committee(committee)
+                .map_err(|error| {
+                    BleepConnectError::ProofVerificationFailed(format!(
+                        "invalid BLEEP committee configuration: {error}"
+                    ))
+                })?;
+        }
         Ok(Arc::new(orchestrator))
     }
 }
@@ -1192,11 +1376,38 @@ mod tests {
             ..BleepConnectConfig::default()
         };
 
-        Arc::new(
+        let orchestrator = Arc::new(
             BleepConnectOrchestrator::new_with_escrow_verifier(config, kp, escrow_verifier)
                 .await
                 .unwrap(),
-        )
+        );
+        let committee_key = ClassicalKeyPair::generate();
+        orchestrator
+            .verification
+            .with_bleep_committee(BleepCommitteeSnapshot {
+                epoch: 0,
+                members: vec![bleep_connect_adapters::verification::BleepCommitteeMember {
+                    validator_id: "test-validator".into(),
+                    public_key: committee_key.public_key_bytes(),
+                    voting_power: 1,
+                }],
+            })
+            .unwrap();
+        orchestrator
+            .verification
+            .with_evm_config(
+                EvmChainConfig::for_chain(ChainId::Ethereum).unwrap(),
+                EvmCheckpoint {
+                    number: 0,
+                    block_hash: [7; 32],
+                },
+                EvmCheckpoint {
+                    number: 12,
+                    block_hash: [8; 32],
+                },
+            )
+            .unwrap();
+        orchestrator
     }
 
     async fn make_orchestrator() -> Arc<BleepConnectOrchestrator> {
@@ -1358,7 +1569,7 @@ mod tests {
             dest_app: "fulfill".into(),
             source_chain: ChainId::BLEEP,
             dest_chain: ChainId::Ethereum,
-            source_tx_ref: "0xsource".into(),
+            source_tx_ref: format!("0x{}", "22".repeat(32)),
             sender: sender.clone(),
             recipient: UniversalAddress::ethereum("0x00000000000000000000000000000000000000aa"),
             payload: b"hello".to_vec(),
@@ -1426,5 +1637,23 @@ mod tests {
         let reports = orc.reconcile_assets();
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].locked_total, 1_000_000_000);
+    }
+
+    #[tokio::test]
+    async fn failed_message_claim_rolls_back_registry_profile_and_claim() {
+        let orc = make_orchestrator().await;
+        orc.relayers
+            .register(
+                "r1",
+                "operator",
+                UniversalAddress::new(ChainId::BLEEP, "bleep1relayer".into()),
+                crate::relayers::DEFAULT_MIN_RELAYER_BOND,
+                now(),
+            )
+            .unwrap();
+        let missing_message = [0x99u8; 32];
+        assert!(orc.claim_message(missing_message, "r1", now()).is_err());
+        assert_eq!(orc.relayers.get("r1").unwrap().assigned, 0);
+        assert!(orc.relayers.claim_record(&missing_message).is_none());
     }
 }

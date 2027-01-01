@@ -35,7 +35,7 @@ The register's "Partially Implemented" label conflates two very different situat
 | PBFT and PoS consensus | Partially Implemented | 3,681-line PBFT engine, view change, finality gadget, slashing engine, chaos engine (504 lines), safety invariants (326 lines), committee snapshot and vote gossip wired in `src/node/mod.rs` | **Evidence**: no multi-process or multi-host agreement run ever recorded |
 | Cross-shard 2PC and recovery | Partially Implemented | `cross_shard_2pc.rs`, locking, recovery, rollback engine, staged-clone commits, per-shard slashing | **Evidence + crash matrix**: restart mid-commit is untested outside unit scope |
 | Shard state projection | Partially Implemented | `StateManager` is authoritative; typed `ShardTransfer`, shared `Value` (`u128`), snapshot v2, staging, read-only reconciliation | **Verification**: projection is a cache, not a second ledger; current-head CI and snapshot tests must be green before closure |
-| BLEEP Connect EVM verification | Partially Implemented | Header-chain, tx-inclusion, receipt-inclusion, `BleepFulfill` event verification, `SourceChainVerifier` trait, fail-closed default | **Coverage**: only EVM and BLEEP verifiers exist; 16 declared chain IDs have none |
+| BLEEP Connect verification and intent settlement | Partially Implemented | EVM header/MPT/finality verification, Bitcoin SPV, explicitly pinned BLEEP committees, fail-closed defaults, canonical V2 intent IDs, durable Layer-4 snapshots/recovery, and complete pending-intent RPC payloads | **Coverage**: focused adapter/types/Layer-4 tests pass; live foreign-chain conformance, full RPC tests, independent audit, and production deployment evidence remain open. Unsupported chains fail closed rather than being silently trusted |
 | BIP documentation process | Partially Implemented | Templates and drafts present | **Ratification**: owner assignment and review |
 | Documentation checks | Partially Implemented | Local checker + CI workflow; 125 files, 53 BPDS, 373 links green | **External links / technical claim review** |
 | Execution-validity STARK | **Planned** | 48-column AIR proves bounded metadata only | **Research**: a validity circuit does not exist |
@@ -193,7 +193,7 @@ Each tranche is independently mergeable, CI-proven, and leaves the tree green.
 ### Tranche 3 — Interop coverage
 
 - Bitcoin SPV verifier (header chain + Merkle inclusion) using existing `sha2` — no new dependency.
-- Cosmos/Tendermint light-client verifier and Solana signature verification — **requires `ed25519-dalek`** (dependency decision, §5).
+- Cosmos/Tendermint light-client verifier and Solana signature verification — **explicitly unsupported in this build**. No `ed25519-dalek` dependency or Ed25519 verification path is introduced; both are rejected at admission with `UnsupportedChain`.
 - Relayer/executor liveness: heartbeat expiry, intent timeout, execution-proof rejection paths.
 - Replace the "fails closed" default with an explicit per-chain support matrix that the RPC reports.
 
@@ -242,10 +242,10 @@ Each tranche is independently mergeable, CI-proven, and leaves the tree green.
 
 ## 5. Decisions required
 
-1. **Dependency policy.** Tranches 3 and 4 need crates that are *not* in `Cargo.lock` (`ed25519-dalek`, `pkcs11`). Everything currently in use is already locked; adding these is a supply-chain decision, not a technical one.
+1. **Dependency policy.** Tranche 4 needs `pkcs11`, which is *not* in `Cargo.lock`. Tranche 3 uses the existing `sha2` and post-quantum stack; `ed25519-dalek` is explicitly rejected for this tranche rather than added as a supply-chain decision.
 2. **ZK scope.** Restricted execution-validity circuit (recommended) versus formally narrowing every public claim.
 3. **Custody target.** Software keystore only, PKCS#11 (HSM), or both behind one trait.
-4. **Chain priority** for tranche 3: Bitcoin SPV first (no new dependency) or Cosmos/Solana first (needs `ed25519`).
+4. **Chain priority** for tranche 3: Bitcoin SPV first (existing `sha2`, no new dependency). Cosmos/Solana remain deferred and unsupported; their former Ed25519 path is not pursued.
 5. **Testnet timing**, because tranche 7 gates every "usable network" claim.
 
 ---

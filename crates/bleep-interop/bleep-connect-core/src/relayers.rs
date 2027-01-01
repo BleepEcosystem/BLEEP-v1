@@ -15,13 +15,13 @@
 //! reputation scoring, not bond destruction.
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 
 use bleep_connect_types::{BleepConnectError, BleepConnectResult, UniversalAddress};
 
-use crate::store::{collections, decode_value, encode_value, ConnectStore};
+use crate::store::{collections, decode_value, encode_value, ConnectStore, ConnectStoreOperation};
 
 /// Default minimum relayer bond (base units of the bond asset).
 pub const DEFAULT_MIN_RELAYER_BOND: u128 = 10_000_000_000;
@@ -29,6 +29,48 @@ pub const DEFAULT_MIN_RELAYER_BOND: u128 = 10_000_000_000;
 pub const RELAYER_HEARTBEAT_STALE_SECS: u64 = 300;
 /// Default dispute/appeal window before a fault bond may be slashed.
 pub const DEFAULT_DISPUTE_WINDOW_SECS: u64 = 3_600;
+/// Default execution-claim lease. Heartbeats renew active leases; expiry
+/// permits another eligible relayer to take over the claim.
+pub const DEFAULT_RELAYER_CLAIM_LEASE_SECS: u64 = 300;
+
+/// Durable claim and its lease boundary. `generation` changes on takeover so
+/// stale rollback/release operations cannot remove a newer claimant's record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayerClaim {
+    pub relayer_id: String,
+    pub lease_expires_at: u64,
+    pub generation: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClaimOutcome {
+    Claimed,
+    Renewed,
+    Takeover,
+}
+
+/// Snapshots needed to undo a coordinated registry/message claim. The
+/// installed claim generation is the compare-and-swap token; the profile
+/// snapshots prevent a failed message update from leaving `assigned` (or a
+/// takeover statistic) committed on only one side.
+#[derive(Debug, Clone)]
+pub(crate) struct ClaimMutation {
+    pub message_id: [u8; 32],
+    pub relayer_id: String,
+    pub outcome: ClaimOutcome,
+    pub installed: RelayerClaim,
+    pub previous: Option<RelayerClaim>,
+    pub previous_profile: Option<RelayerProfile>,
+    pub installed_profile: Option<RelayerProfile>,
+}
+
+/// A registry claim prepared without changing either durable or in-memory
+/// state. The coordinator can append the message operation and commit both
+/// sides with one `ConnectStore::write_batch` call.
+pub(crate) struct PreparedClaimMutation {
+    pub mutation: ClaimMutation,
+    pub operations: Vec<ConnectStoreOperation>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RelayerStatus {
@@ -48,7 +90,7 @@ impl RelayerStatus {
 }
 
 /// A registered relayer operator.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayerProfile {
     pub relayer_id: String,
     pub operator: String,
@@ -139,9 +181,13 @@ pub struct FaultReport {
 
 pub struct RelayerRegistry {
     store: Arc<dyn ConnectStore>,
+    /// Serialises registry mutations within this process. The store batch
+    /// makes the durable profile/claim update atomic; this lock also keeps
+    /// the in-memory maps in the same order.
+    mutation_lock: Mutex<()>,
     relayers: RwLock<HashMap<String, RelayerProfile>>,
-    /// message_id -> relayer_id (durable single-winner claims)
-    claims: RwLock<HashMap<[u8; 32], String>>,
+    /// message_id -> durable single-winner claim and lease
+    claims: RwLock<HashMap<[u8; 32], RelayerClaim>>,
     /// evidence_hash -> report
     faults: RwLock<HashMap<[u8; 32], FaultReport>>,
     min_bond: RwLock<u128>,
@@ -152,6 +198,7 @@ impl RelayerRegistry {
     pub fn new(store: Arc<dyn ConnectStore>) -> Self {
         Self {
             store,
+            mutation_lock: Mutex::new(()),
             relayers: RwLock::new(HashMap::new()),
             claims: RwLock::new(HashMap::new()),
             faults: RwLock::new(HashMap::new()),
@@ -170,56 +217,109 @@ impl RelayerRegistry {
 
     /// Update the minimum bond (governance-applied, §12).
     pub fn set_min_bond(&self, amount: u128) -> BleepConnectResult<()> {
+        let _mutation = self.mutation_guard()?;
         *self.min_bond.write().map_err(|_| lock_err("min_bond"))? = amount;
         Ok(())
     }
 
     pub fn load_persisted(&self) -> BleepConnectResult<()> {
-        if let Ok(pairs) = self.store.scan_prefix(collections::RELAYERS, &[]) {
-            let mut map = self.relayers.write().map_err(|_| lock_err("relayers"))?;
-            for (_, v) in pairs {
-                if let Ok(profile) = decode_value::<RelayerProfile>(&v) {
-                    map.insert(profile.relayer_id.clone(), profile);
-                }
+        let pairs = self.store.scan_prefix(collections::RELAYERS, &[])?;
+        let mut profiles = self.relayers.write().map_err(|_| lock_err("relayers"))?;
+        for (key, value) in pairs {
+            let profile = decode_value::<RelayerProfile>(&value)?;
+            if key != profile.relayer_id.as_bytes() {
+                return Err(BleepConnectError::SerializationError(
+                    "relayer profile key does not match its identity".into(),
+                ));
             }
+            profiles.insert(profile.relayer_id.clone(), profile);
         }
-        if let Ok(pairs) = self.store.scan_prefix(collections::RELAYER_CLAIMS, &[]) {
-            let mut map = self.claims.write().map_err(|_| lock_err("claims"))?;
-            for (k, v) in pairs {
-                if k.len() == 32 {
-                    if let Ok(relayer) = decode_value::<String>(&v) {
-                        let mut id = [0u8; 32];
-                        id.copy_from_slice(&k);
-                        map.insert(id, relayer);
+        drop(profiles);
+
+        let pairs = self.store.scan_prefix(collections::RELAYER_CLAIMS, &[])?;
+        let mut claims = self.claims.write().map_err(|_| lock_err("claims"))?;
+        for (key, value) in pairs {
+            if key.len() != 32 {
+                return Err(BleepConnectError::SerializationError(
+                    "relayer claim key is not 32 bytes".into(),
+                ));
+            }
+            let mut id = [0u8; 32];
+            id.copy_from_slice(&key);
+            // Claims written before leases used a bare String. Load those with
+            // an already-expired lease so a new claimant can take over instead
+            // of losing the old record; malformed values remain hard errors.
+            match decode_value::<RelayerClaim>(&value) {
+                Ok(claim) => {
+                    claims.insert(id, claim);
+                }
+                Err(claim_error) => match decode_value::<String>(&value) {
+                    Ok(relayer) => {
+                        claims.insert(
+                            id,
+                            RelayerClaim {
+                                relayer_id: relayer,
+                                lease_expires_at: 0,
+                                generation: 0,
+                            },
+                        );
                     }
-                }
+                    Err(_) => return Err(claim_error),
+                },
             }
         }
-        if let Ok(pairs) = self.store.scan_prefix(collections::RELAYER_FAULTS, &[]) {
-            let mut map = self.faults.write().map_err(|_| lock_err("faults"))?;
-            for (_, v) in pairs {
-                if let Ok(report) = decode_value::<FaultReport>(&v) {
-                    map.insert(report.evidence_hash, report);
-                }
+        drop(claims);
+
+        let pairs = self.store.scan_prefix(collections::RELAYER_FAULTS, &[])?;
+        let mut faults = self.faults.write().map_err(|_| lock_err("faults"))?;
+        for (key, value) in pairs {
+            if key.len() != 32 {
+                return Err(BleepConnectError::SerializationError(
+                    "relayer fault key is not 32 bytes".into(),
+                ));
             }
+            let report = decode_value::<FaultReport>(&value)?;
+            if key != report.evidence_hash.as_slice() {
+                return Err(BleepConnectError::SerializationError(
+                    "relayer fault key does not match its evidence hash".into(),
+                ));
+            }
+            faults.insert(report.evidence_hash, report);
         }
         Ok(())
     }
 
-    fn persist_profile(&self, profile: &RelayerProfile) -> BleepConnectResult<()> {
-        self.store.put(
-            collections::RELAYERS,
-            profile.relayer_id.as_bytes(),
-            &encode_value(profile)?,
-        )
-    }
-
-    fn persist_fault(&self, report: &FaultReport) -> BleepConnectResult<()> {
-        self.store.put(
+    fn fault_operation(report: &FaultReport) -> BleepConnectResult<ConnectStoreOperation> {
+        Ok(ConnectStoreOperation::put(
             collections::RELAYER_FAULTS,
             &report.evidence_hash,
             &encode_value(report)?,
-        )
+        ))
+    }
+
+    fn mutation_guard(&self) -> BleepConnectResult<std::sync::MutexGuard<'_, ()>> {
+        self.mutation_lock
+            .lock()
+            .map_err(|_| lock_err("registry mutation"))
+    }
+
+    fn profile_operation(profile: &RelayerProfile) -> BleepConnectResult<ConnectStoreOperation> {
+        Ok(ConnectStoreOperation::put(
+            collections::RELAYERS,
+            profile.relayer_id.as_bytes(),
+            &encode_value(profile)?,
+        ))
+    }
+
+    fn claim_operation(
+        message_id: &[u8; 32],
+        claim: &RelayerClaim,
+    ) -> BleepConnectResult<ConnectStoreOperation> {
+        Ok(ConnectStoreOperation::put(
+            collections::RELAYER_CLAIMS,
+            message_id,
+            &encode_value(claim)?,
+        ))
     }
 
     /// Register a relayer. Bond must meet `min_bond`; underbonded
@@ -232,6 +332,7 @@ impl RelayerRegistry {
         bond_amount: u128,
         now: u64,
     ) -> BleepConnectResult<RelayerProfile> {
+        address.chain.ensure_supported()?;
         if relayer_id.trim().is_empty() {
             return Err(BleepConnectError::InternalError(
                 "relayer_id must not be empty".into(),
@@ -258,7 +359,19 @@ impl RelayerRegistry {
             invalid_proofs: 0,
             reputation_bps: 5_000,
         };
-        self.persist_profile(&profile)?;
+        let _mutation = self.mutation_guard()?;
+        if self
+            .relayers
+            .read()
+            .map_err(|_| lock_err("relayers"))?
+            .contains_key(relayer_id)
+        {
+            return Err(BleepConnectError::ReplayDetected(format!(
+                "relayer {relayer_id} is already registered"
+            )));
+        }
+        self.store
+            .write_batch(vec![Self::profile_operation(&profile)?])?;
         self.relayers
             .write()
             .map_err(|_| lock_err("relayers"))?
@@ -287,118 +400,445 @@ impl RelayerRegistry {
     }
 
     pub fn heartbeat(&self, relayer_id: &str, now: u64) -> BleepConnectResult<()> {
-        let profile = {
-            let mut map = self.relayers.write().map_err(|_| lock_err("relayers"))?;
-            let p = map
-                .get_mut(relayer_id)
-                .ok_or_else(|| BleepConnectError::InternalError("unknown relayer".into()))?;
-            p.last_heartbeat_at = now;
-            if p.status == RelayerStatus::Degraded {
-                p.status = RelayerStatus::Active;
-            }
-            p.clone()
-        };
-        self.persist_profile(&profile)
+        let _mutation = self.mutation_guard()?;
+        let mut claims = self.claims.write().map_err(|_| lock_err("claims"))?;
+        let mut relayers = self.relayers.write().map_err(|_| lock_err("relayers"))?;
+        let mut profile = relayers
+            .get(relayer_id)
+            .cloned()
+            .ok_or_else(|| BleepConnectError::InternalError("unknown relayer".into()))?;
+        if now < profile.last_heartbeat_at {
+            return Err(BleepConnectError::InternalError(
+                "heartbeat timestamp regresses".into(),
+            ));
+        }
+        profile.last_heartbeat_at = now;
+        if profile.status == RelayerStatus::Degraded {
+            profile.status = RelayerStatus::Active;
+        }
+
+        // Renew only claims that are still owned by this relayer and still
+        // active. The write lock is held until the generation-checked batch
+        // is committed, so a takeover cannot be overwritten by this snapshot.
+        let owned_ids: Vec<[u8; 32]> = claims
+            .iter()
+            .filter(|(_, claim)| claim.relayer_id == relayer_id && now < claim.lease_expires_at)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut renewals = Vec::with_capacity(owned_ids.len());
+        let mut operations = Vec::with_capacity(owned_ids.len() + 1);
+        operations.push(Self::profile_operation(&profile)?);
+        for id in owned_ids {
+            let previous = claims.get(&id).cloned().ok_or_else(|| {
+                BleepConnectError::InternalError("claim disappeared during heartbeat".into())
+            })?;
+            let mut renewed = previous;
+            renewed.lease_expires_at = now
+                .checked_add(DEFAULT_RELAYER_CLAIM_LEASE_SECS)
+                .ok_or_else(|| BleepConnectError::AmountOverflow)?;
+            // Every write gets a new generation, including renewal. A stale
+            // rollback therefore cannot delete a lease just extended by a
+            // concurrent heartbeat.
+            renewed.generation = renewed.generation.saturating_add(1);
+            operations.push(Self::claim_operation(&id, &renewed)?);
+            renewals.push((id, renewed));
+        }
+        self.store.write_batch(operations)?;
+        relayers.insert(relayer_id.to_string(), profile);
+        for (id, claim) in renewals {
+            claims.insert(id, claim);
+        }
+        Ok(())
     }
 
-    /// Claim a message for execution (single winner, durable).
-    /// Re-claiming by the same relayer is idempotent.
+    /// Claim a message for execution using the default lease duration.
+    /// Re-claiming by the same relayer is idempotent and renews its lease.
     pub fn claim_message(
         &self,
         message_id: [u8; 32],
         relayer_id: &str,
         now: u64,
     ) -> BleepConnectResult<()> {
-        {
-            let map = self.claims.read().map_err(|_| lock_err("claims"))?;
-            if let Some(existing) = map.get(&message_id) {
-                if existing == relayer_id {
-                    return Ok(());
-                }
-                return Err(BleepConnectError::ReplayDetected(format!(
-                    "message {} already claimed by {existing}",
-                    hex::encode(message_id)
-                )));
-            }
-        }
-        // Check relayer eligibility before persisting the claim.
-        {
-            let map = self.relayers.read().map_err(|_| lock_err("relayers"))?;
-            let profile = map
-                .get(relayer_id)
-                .ok_or_else(|| BleepConnectError::InternalError("unknown relayer".into()))?;
-            if profile.effective_status(now) == RelayerStatus::Suspended {
-                return Err(BleepConnectError::ExecutorNotQualified(format!(
-                    "relayer {relayer_id} is suspended"
-                )));
-            }
-        }
-        self.store.put(
-            collections::RELAYER_CLAIMS,
-            &message_id,
-            &encode_value(&relayer_id.to_string())?,
+        self.claim_message_with_lease(
+            message_id,
+            relayer_id,
+            DEFAULT_RELAYER_CLAIM_LEASE_SECS,
+            now,
+        )
+        .map(|_| ())
+    }
+
+    /// Lease-aware claim operation. A different relayer may take over only
+    /// after the current lease has expired. The return value tells the RPC
+    /// layer whether the message engine must replace its claimant.
+    pub fn claim_message_with_lease(
+        &self,
+        message_id: [u8; 32],
+        relayer_id: &str,
+        lease_secs: u64,
+        now: u64,
+    ) -> BleepConnectResult<ClaimOutcome> {
+        self.claim_message_with_lease_record_full(message_id, relayer_id, lease_secs, now)
+            .map(|mutation| mutation.outcome)
+    }
+
+    /// Claim and return both the exact durable record and the profile
+    /// snapshots needed for coordinated rollback.
+    pub(crate) fn claim_message_with_lease_record_full(
+        &self,
+        message_id: [u8; 32],
+        relayer_id: &str,
+        lease_secs: u64,
+        now: u64,
+    ) -> BleepConnectResult<ClaimMutation> {
+        let _mutation = self.mutation_guard()?;
+        self.claim_message_with_lease_record_full_locked(message_id, relayer_id, lease_secs, now)
+    }
+
+    fn claim_message_with_lease_record_full_locked(
+        &self,
+        message_id: [u8; 32],
+        relayer_id: &str,
+        lease_secs: u64,
+        now: u64,
+    ) -> BleepConnectResult<ClaimMutation> {
+        let prepared = self.prepare_claim_message_with_lease_record_full_locked(
+            message_id, relayer_id, lease_secs, now,
         )?;
-        let mut claims = self.claims.write().map_err(|_| lock_err("claims"))?;
-        // Re-check under the write lock (concurrent claim race).
-        if let Some(existing) = claims.get(&message_id) {
-            if existing != relayer_id {
+        let PreparedClaimMutation {
+            mutation,
+            operations,
+        } = prepared;
+        self.store.write_batch(operations)?;
+        self.commit_claim_mutation(mutation.clone())?;
+        Ok(mutation)
+    }
+
+    /// Prepare a registry mutation without writing or changing either map.
+    /// The caller holds `mutation_lock`, so no other registry writer can
+    /// invalidate the snapshots before the coordinated batch is committed.
+    fn prepare_claim_message_with_lease_record_full_locked(
+        &self,
+        message_id: [u8; 32],
+        relayer_id: &str,
+        lease_secs: u64,
+        now: u64,
+    ) -> BleepConnectResult<PreparedClaimMutation> {
+        if lease_secs == 0 {
+            return Err(BleepConnectError::InternalError(
+                "claim lease must be positive".into(),
+            ));
+        }
+        let claims = self.claims.read().map_err(|_| lock_err("claims"))?;
+        let relayers = self.relayers.read().map_err(|_| lock_err("relayers"))?;
+        let profile = relayers
+            .get(relayer_id)
+            .cloned()
+            .ok_or_else(|| BleepConnectError::InternalError("unknown relayer".into()))?;
+        if profile.effective_status(now) == RelayerStatus::Suspended {
+            return Err(BleepConnectError::ExecutorNotQualified(format!(
+                "relayer {relayer_id} is suspended"
+            )));
+        }
+
+        let existing = claims.get(&message_id).cloned();
+        let active = existing
+            .as_ref()
+            .map(|claim| now < claim.lease_expires_at)
+            .unwrap_or(false);
+        let outcome = match &existing {
+            Some(claim) if claim.relayer_id == relayer_id => ClaimOutcome::Renewed,
+            Some(claim) if active => {
                 return Err(BleepConnectError::ReplayDetected(format!(
-                    "message {} already claimed by {existing}",
-                    hex::encode(message_id)
+                    "message {} already claimed by {} until {}",
+                    hex::encode(message_id),
+                    claim.relayer_id,
+                    claim.lease_expires_at
+                )))
+            }
+            Some(_) => ClaimOutcome::Takeover,
+            None => ClaimOutcome::Claimed,
+        };
+        let generation = existing
+            .as_ref()
+            .map(|claim| claim.generation.saturating_add(1))
+            .unwrap_or(0);
+        let claim = RelayerClaim {
+            relayer_id: relayer_id.to_string(),
+            lease_expires_at: now
+                .checked_add(lease_secs)
+                .ok_or_else(|| BleepConnectError::AmountOverflow)?,
+            generation,
+        };
+        let changes_profile = matches!(outcome, ClaimOutcome::Claimed | ClaimOutcome::Takeover);
+        let previous_profile = changes_profile.then(|| profile.clone());
+        let mut profile = profile;
+        let mut operations = vec![Self::claim_operation(&message_id, &claim)?];
+        if changes_profile {
+            profile.assigned = profile.assigned.saturating_add(1);
+            operations.push(Self::profile_operation(&profile)?);
+        }
+        let installed_profile = if changes_profile { Some(profile) } else { None };
+        Ok(PreparedClaimMutation {
+            mutation: ClaimMutation {
+                message_id,
+                relayer_id: relayer_id.to_string(),
+                outcome,
+                installed: claim,
+                previous: existing,
+                previous_profile,
+                installed_profile,
+            },
+            operations,
+        })
+    }
+
+    /// Install an already-durable prepared claim. The mutation lock must still
+    /// be held; the compare checks reject a stale snapshot rather than
+    /// overwriting a newer lease or profile.
+    fn commit_claim_mutation(&self, mutation: ClaimMutation) -> BleepConnectResult<()> {
+        let ClaimMutation {
+            message_id,
+            relayer_id,
+            previous,
+            previous_profile,
+            installed,
+            installed_profile,
+            ..
+        } = mutation;
+        let mut claims = self.claims.write().map_err(|_| lock_err("claims"))?;
+        let mut relayers = self.relayers.write().map_err(|_| lock_err("relayers"))?;
+        if claims.get(&message_id) != previous.as_ref() {
+            return Err(BleepConnectError::ReplayDetected(format!(
+                "message {} claim changed before commit",
+                hex::encode(message_id)
+            )));
+        }
+        if let Some(previous_profile) = previous_profile.as_ref() {
+            if relayers.get(&relayer_id) != Some(previous_profile) {
+                return Err(BleepConnectError::ReplayDetected(format!(
+                    "relayer {relayer_id} profile changed before commit"
                 )));
             }
-            return Ok(());
         }
-        claims.insert(message_id, relayer_id.to_string());
-        drop(claims);
-        // Stats: assigned += 1, reputation nudged by liveness.
-        let profile = {
-            let mut map = self.relayers.write().map_err(|_| lock_err("relayers"))?;
-            let p = map.get_mut(relayer_id).unwrap();
-            p.assigned += 1;
-            p.clone()
-        };
-        self.persist_profile(&profile)
+        claims.insert(message_id, installed);
+        if let Some(profile) = installed_profile {
+            relayers.insert(relayer_id, profile);
+        }
+        Ok(())
+    }
+
+    /// Atomically persist a relayer claim/profile update and its message
+    /// transition. Both engines must use the orchestrator's shared store.
+    /// The message write lock is held until the batch and both in-memory maps
+    /// are installed, so a crash cannot leave only one durable side behind.
+    pub(crate) fn claim_message_coordinated<F>(
+        &self,
+        messages: &crate::messaging::MessageEngine,
+        message_id: [u8; 32],
+        relayer_id: &str,
+        lease_secs: u64,
+        now: u64,
+        update_message: F,
+    ) -> BleepConnectResult<ClaimOutcome>
+    where
+        F: FnOnce(&mut crate::messaging::MessageRecord, ClaimOutcome) -> BleepConnectResult<()>,
+    {
+        let _mutation = self.mutation_guard()?;
+        let mut message_update = messages.lock_record_for_update(&message_id)?;
+        let prepared = self.prepare_claim_message_with_lease_record_full_locked(
+            message_id, relayer_id, lease_secs, now,
+        )?;
+        let outcome = prepared.mutation.outcome;
+        let mut candidate = message_update.record().clone();
+
+        // A durable lease and the message claimant must describe the same
+        // execution. A missing claimant is accepted only as the legacy
+        // interrupted-write recovery shape; a different claimant is never
+        // overwritten silently.
+        if let Some(previous) = prepared.mutation.previous.as_ref() {
+            if let Some(current) = candidate.claimed_by.as_deref() {
+                if current != previous.relayer_id {
+                    return Err(BleepConnectError::ReplayDetected(format!(
+                        "message claimant {current} does not match durable lease holder {}",
+                        previous.relayer_id
+                    )));
+                }
+            }
+        } else if let Some(current) = candidate.claimed_by.as_deref() {
+            if current != relayer_id {
+                return Err(BleepConnectError::ReplayDetected(format!(
+                    "message already has claimant {current} without a matching lease"
+                )));
+            }
+        }
+        update_message(&mut candidate, outcome)?;
+        if candidate.claimed_by.as_deref() != Some(relayer_id) {
+            return Err(BleepConnectError::InternalError(
+                "message claim transition did not install the authorised claimant".into(),
+            ));
+        }
+
+        let mut operations = prepared.operations;
+        operations.push(ConnectStoreOperation::put(
+            collections::MESSAGES,
+            &message_id,
+            &encode_value(&candidate)?,
+        ));
+        messages.write_batch(operations)?;
+        message_update.set_record(candidate);
+        self.commit_claim_mutation(prepared.mutation)?;
+        Ok(outcome)
     }
 
     pub fn claimed_by(&self, message_id: &[u8; 32]) -> Option<String> {
         self.claims
             .read()
             .ok()
+            .and_then(|m| m.get(message_id).map(|claim| claim.relayer_id.clone()))
+    }
+
+    /// Raw durable claim record, including its lease and generation.
+    pub fn claim_record(&self, message_id: &[u8; 32]) -> Option<RelayerClaim> {
+        self.claims
+            .read()
+            .ok()
             .and_then(|m| m.get(message_id).cloned())
     }
 
-    /// Release a claim (executor finished, failed, or lease takeover
-    /// after expiry is handled by the caller removing the claim).
-    pub fn release_claim(&self, message_id: &[u8; 32]) -> BleepConnectResult<()> {
-        self.store.delete(collections::RELAYER_CLAIMS, message_id)?;
-        self.claims
-            .write()
-            .map_err(|_| lock_err("claims"))?
-            .remove(message_id);
+    /// Checked release used by administrative callers. Prefer
+    /// [`Self::release_claim_for_generation`] for settlement rollback: a
+    /// relayer name alone cannot distinguish a renewal from an older lease.
+    pub fn release_claim_for(
+        &self,
+        message_id: &[u8; 32],
+        relayer_id: &str,
+    ) -> BleepConnectResult<()> {
+        let _mutation = self.mutation_guard()?;
+        let mut claims = self.claims.write().map_err(|_| lock_err("claims"))?;
+        if let Some(existing) = claims.get(message_id) {
+            if existing.relayer_id != relayer_id {
+                return Err(BleepConnectError::ReplayDetected(format!(
+                    "message {} is claimed by {}",
+                    hex::encode(message_id),
+                    existing.relayer_id
+                )));
+            }
+        }
+        self.store.write_batch(vec![ConnectStoreOperation::delete(
+            collections::RELAYER_CLAIMS,
+            message_id,
+        )])?;
+        claims.remove(message_id);
+        Ok(())
+    }
+
+    /// Release exactly the claim generation installed by a coordinated
+    /// operation. A heartbeat, takeover, or another release makes the expected
+    /// value differ and the operation fails without touching the new claim.
+    pub fn release_claim_for_generation(
+        &self,
+        message_id: &[u8; 32],
+        expected: &RelayerClaim,
+    ) -> BleepConnectResult<()> {
+        let _mutation = self.mutation_guard()?;
+        let mut claims = self.claims.write().map_err(|_| lock_err("claims"))?;
+        if claims.get(message_id) != Some(expected) {
+            return Err(BleepConnectError::ReplayDetected(format!(
+                "message {} claim generation changed",
+                hex::encode(message_id)
+            )));
+        }
+        self.store.write_batch(vec![ConnectStoreOperation::delete(
+            collections::RELAYER_CLAIMS,
+            message_id,
+        )])?;
+        claims.remove(message_id);
+        Ok(())
+    }
+
+    /// Restore the complete registry side of a coordinated claim. Both the
+    /// claim and the relayer profile are written in one batch. A heartbeat,
+    /// outcome update, takeover, or another release invalidates the token and
+    /// is never overwritten by stale rollback state.
+    #[cfg(test)]
+    pub(crate) fn restore_claim_mutation(
+        &self,
+        mutation: &ClaimMutation,
+    ) -> BleepConnectResult<()> {
+        let _mutation = self.mutation_guard()?;
+        self.restore_claim_mutation_locked(mutation)
+    }
+
+    fn restore_claim_mutation_locked(&self, mutation: &ClaimMutation) -> BleepConnectResult<()> {
+        let mut claims = self.claims.write().map_err(|_| lock_err("claims"))?;
+        let mut relayers = self.relayers.write().map_err(|_| lock_err("relayers"))?;
+        if claims.get(&mutation.message_id) != Some(&mutation.installed) {
+            return Err(BleepConnectError::ReplayDetected(format!(
+                "message {} claim generation changed during rollback",
+                hex::encode(mutation.message_id)
+            )));
+        }
+
+        let mut operations = Vec::with_capacity(2);
+        if let Some(previous_profile) = &mutation.previous_profile {
+            let installed_profile = mutation.installed_profile.as_ref().ok_or_else(|| {
+                BleepConnectError::InternalError("missing installed profile snapshot".into())
+            })?;
+            if relayers.get(&mutation.relayer_id) != Some(installed_profile) {
+                return Err(BleepConnectError::ReplayDetected(format!(
+                    "relayer {} profile changed during claim rollback",
+                    mutation.relayer_id
+                )));
+            }
+            operations.push(Self::profile_operation(previous_profile)?);
+        }
+        match &mutation.previous {
+            Some(claim) => operations.push(Self::claim_operation(&mutation.message_id, claim)?),
+            None => operations.push(ConnectStoreOperation::delete(
+                collections::RELAYER_CLAIMS,
+                &mutation.message_id,
+            )),
+        }
+        self.store.write_batch(operations)?;
+
+        if let Some(previous_profile) = mutation.previous_profile.clone() {
+            relayers.insert(mutation.relayer_id.clone(), previous_profile);
+        }
+        match mutation.previous.clone() {
+            Some(claim) => {
+                claims.insert(mutation.message_id, claim);
+            }
+            None => {
+                claims.remove(&mutation.message_id);
+            }
+        }
         Ok(())
     }
 
     /// Record an execution outcome for reputation/performance (§6).
     pub fn record_outcome(&self, relayer_id: &str, success: bool) -> BleepConnectResult<()> {
-        let profile = {
-            let mut map = self.relayers.write().map_err(|_| lock_err("relayers"))?;
-            let p = map
-                .get_mut(relayer_id)
-                .ok_or_else(|| BleepConnectError::InternalError("unknown relayer".into()))?;
-            if success {
-                p.delivered += 1;
-                // EMA toward 100%: rep = (9*rep + 10000)/10
-                p.reputation_bps = ((p.reputation_bps as u32 * 9 + 10_000) / 10) as u16;
-            } else {
-                p.failed += 1;
-                // EMA toward 0%: rep = (9*rep)/10 — reputation only.
-                // Failures never slash bonds (§6: fault != unavailability).
-                p.reputation_bps = ((p.reputation_bps as u32 * 9) / 10) as u16;
-            }
-            p.clone()
-        };
-        self.persist_profile(&profile)
+        let _mutation = self.mutation_guard()?;
+        let mut map = self.relayers.write().map_err(|_| lock_err("relayers"))?;
+        let previous = map
+            .get(relayer_id)
+            .cloned()
+            .ok_or_else(|| BleepConnectError::InternalError("unknown relayer".into()))?;
+        let mut profile = previous;
+        if success {
+            profile.delivered = profile.delivered.saturating_add(1);
+            // EMA toward 100%: rep = (9*rep + 10000)/10
+            profile.reputation_bps = ((profile.reputation_bps as u32 * 9 + 10_000) / 10) as u16;
+        } else {
+            profile.failed = profile.failed.saturating_add(1);
+            // EMA toward 0%: rep = (9*rep)/10 — reputation only.
+            // Failures never slash bonds (§6: fault != unavailability).
+            profile.reputation_bps = ((profile.reputation_bps as u32 * 9) / 10) as u16;
+        }
+        self.store
+            .write_batch(vec![Self::profile_operation(&profile)?])?;
+        map.insert(relayer_id.to_string(), profile);
+        Ok(())
     }
 
     /// Report an objectively provable fault (§6). The relayer is
@@ -413,33 +853,42 @@ impl RelayerRegistry {
         reporter: &str,
         now: u64,
     ) -> BleepConnectResult<FaultReport> {
+        let dispute_until = now
+            .checked_add(self.dispute_window_secs)
+            .ok_or(BleepConnectError::AmountOverflow)?;
         let report = FaultReport {
             evidence_hash,
             relayer_id: relayer_id.to_string(),
             fault,
             reporter: reporter.to_string(),
             reported_at: now,
-            dispute_until: now + self.dispute_window_secs,
+            dispute_until,
             status: DisputeStatus::Pending,
             slashed_amount: 0,
         };
-        self.persist_fault(&report)?;
-        {
-            let mut faults = self.faults.write().map_err(|_| lock_err("faults"))?;
-            faults.insert(evidence_hash, report.clone());
+        let _mutation = self.mutation_guard()?;
+        let mut relayers = self.relayers.write().map_err(|_| lock_err("relayers"))?;
+        let previous = relayers
+            .get(relayer_id)
+            .cloned()
+            .ok_or_else(|| BleepConnectError::InternalError("unknown relayer".into()))?;
+        let mut faults = self.faults.write().map_err(|_| lock_err("faults"))?;
+        if faults.contains_key(&evidence_hash) {
+            return Err(BleepConnectError::ReplayDetected(format!(
+                "fault evidence {evidence_hash:?} is already reported"
+            )));
         }
-        let profile = {
-            let mut map = self.relayers.write().map_err(|_| lock_err("relayers"))?;
-            let p = map
-                .get_mut(relayer_id)
-                .ok_or_else(|| BleepConnectError::InternalError("unknown relayer".into()))?;
-            p.status = RelayerStatus::Suspended;
-            if matches!(fault, ProvableFault::InvalidProofSubmitted) {
-                p.invalid_proofs += 1;
-            }
-            p.clone()
-        };
-        self.persist_profile(&profile)?;
+        let mut profile = previous;
+        profile.status = RelayerStatus::Suspended;
+        if matches!(fault, ProvableFault::InvalidProofSubmitted) {
+            profile.invalid_proofs = profile.invalid_proofs.saturating_add(1);
+        }
+        self.store.write_batch(vec![
+            Self::fault_operation(&report)?,
+            Self::profile_operation(&profile)?,
+        ])?;
+        faults.insert(evidence_hash, report.clone());
+        relayers.insert(relayer_id.to_string(), profile);
         Ok(report)
     }
 
@@ -465,8 +914,12 @@ impl RelayerRegistry {
     /// slashed. Calling this early (inside the appeal window) is an
     /// error — slashing without appeal is precisely what §6 forbids.
     pub fn uphold_fault(&self, evidence_hash: &[u8; 32], now: u64) -> BleepConnectResult<u128> {
-        let mut report = self
-            .get_fault(evidence_hash)
+        let _mutation = self.mutation_guard()?;
+        let mut relayers = self.relayers.write().map_err(|_| lock_err("relayers"))?;
+        let mut faults = self.faults.write().map_err(|_| lock_err("faults"))?;
+        let report = faults
+            .get(evidence_hash)
+            .cloned()
             .ok_or_else(|| BleepConnectError::InternalError("unknown fault report".into()))?;
         if report.status != DisputeStatus::Pending {
             return Err(BleepConnectError::InternalError(format!(
@@ -480,63 +933,69 @@ impl RelayerRegistry {
                 report.dispute_until
             )));
         }
-        let slashed = {
-            let mut map = self.relayers.write().map_err(|_| lock_err("relayers"))?;
-            let p = map
-                .get_mut(&report.relayer_id)
-                .ok_or_else(|| BleepConnectError::InternalError("relayer not found".into()))?;
-            let amount = p.bond_amount * report.fault.slash_bps() as u128 / 10_000;
-            p.bond_amount -= amount;
-            // Keep the relayer suspended after upheld faults; it must
-            // re-bond/top-up and register again to resume.
-            amount
-        };
+        let previous_profile = relayers
+            .get(&report.relayer_id)
+            .cloned()
+            .ok_or_else(|| BleepConnectError::InternalError("relayer not found".into()))?;
+        let mut profile = previous_profile;
+        let slashed = profile
+            .bond_amount
+            .checked_mul(report.fault.slash_bps() as u128)
+            .ok_or(BleepConnectError::AmountOverflow)?
+            / 10_000;
+        profile.bond_amount = profile.bond_amount.saturating_sub(slashed);
+        // Keep the relayer suspended after upheld faults; it must
+        // re-bond/top-up and register again to resume.
+        let mut report = report;
         report.status = DisputeStatus::Upheld;
         report.slashed_amount = slashed;
-        self.persist_fault(&report)?;
-        self.faults
-            .write()
-            .map_err(|_| lock_err("faults"))?
-            .insert(*evidence_hash, report);
+        self.store.write_batch(vec![
+            Self::profile_operation(&profile)?,
+            Self::fault_operation(&report)?,
+        ])?;
+        relayers.insert(report.relayer_id.clone(), profile);
+        faults.insert(*evidence_hash, report);
         Ok(slashed)
     }
 
     /// Dismiss a fault report (appeal succeeded / insufficient evidence):
     /// the relayer is reinstated unless other pending faults remain.
     pub fn dismiss_fault(&self, evidence_hash: &[u8; 32]) -> BleepConnectResult<()> {
-        let mut report = self
-            .get_fault(evidence_hash)
+        let _mutation = self.mutation_guard()?;
+        let mut relayers = self.relayers.write().map_err(|_| lock_err("relayers"))?;
+        let mut faults = self.faults.write().map_err(|_| lock_err("faults"))?;
+        let report = faults
+            .get(evidence_hash)
+            .cloned()
             .ok_or_else(|| BleepConnectError::InternalError("unknown fault report".into()))?;
         if report.status != DisputeStatus::Pending {
             return Err(BleepConnectError::InternalError(
                 "fault dispute already decided".into(),
             ));
         }
-        report.status = DisputeStatus::Dismissed;
-        self.persist_fault(&report)?;
-        self.faults
-            .write()
-            .map_err(|_| lock_err("faults"))?
-            .insert(*evidence_hash, report.clone());
-        // Reinstate if no other pending faults against this relayer.
-        let still_pending = self
-            .list_faults()
-            .iter()
-            .any(|r| r.relayer_id == report.relayer_id && r.status == DisputeStatus::Pending);
+        let still_pending = faults.values().any(|candidate| {
+            candidate.evidence_hash != *evidence_hash
+                && candidate.relayer_id == report.relayer_id
+                && candidate.status == DisputeStatus::Pending
+        });
+        let previous_profile = relayers
+            .get(&report.relayer_id)
+            .cloned()
+            .ok_or_else(|| BleepConnectError::InternalError("relayer not found".into()))?;
+        let mut profile = previous_profile;
         if !still_pending {
-            let reinstated = {
-                let mut map = self.relayers.write().map_err(|_| lock_err("relayers"))?;
-                match map.get_mut(&report.relayer_id) {
-                    Some(p) => {
-                        p.status = RelayerStatus::Active;
-                        Some(p.clone())
-                    }
-                    None => None,
-                }
-            };
-            if let Some(p) = reinstated {
-                self.persist_profile(&p)?;
-            }
+            profile.status = RelayerStatus::Active;
+        }
+        let mut report = report;
+        report.status = DisputeStatus::Dismissed;
+        let mut operations = vec![Self::fault_operation(&report)?];
+        if !still_pending {
+            operations.push(Self::profile_operation(&profile)?);
+        }
+        self.store.write_batch(operations)?;
+        faults.insert(*evidence_hash, report.clone());
+        if !still_pending {
+            relayers.insert(report.relayer_id.clone(), profile);
         }
         Ok(())
     }
@@ -588,9 +1047,83 @@ mod tests {
         // Another relayer cannot steal it.
         assert!(r.claim_message(msg, "r2", 120).is_err());
         assert_eq!(r.claimed_by(&msg).as_deref(), Some("r1"));
-        // Release frees it for takeover (lease expiry path).
-        r.release_claim(&msg).unwrap();
+        // Checked release frees it for takeover (lease expiry path).
+        r.release_claim_for(&msg, "r1").unwrap();
         r.claim_message(msg, "r2", 130).unwrap();
+        assert_eq!(r.claimed_by(&msg).as_deref(), Some("r2"));
+    }
+
+    #[test]
+    fn expired_claim_can_be_taken_over_and_stale_release_is_rejected() {
+        let store = Arc::new(InMemoryConnectStore::new());
+        let r = RelayerRegistry::new(store.clone());
+        r.register("r1", "op1", addr(), DEFAULT_MIN_RELAYER_BOND, 100)
+            .unwrap();
+        r.register("r2", "op2", addr(), DEFAULT_MIN_RELAYER_BOND, 100)
+            .unwrap();
+        let msg = [8u8; 32];
+        assert_eq!(
+            r.claim_message_with_lease(msg, "r1", 10, 110).unwrap(),
+            ClaimOutcome::Claimed
+        );
+        assert_eq!(r.claim_record(&msg).unwrap().lease_expires_at, 120);
+        assert!(r.claim_message_with_lease(msg, "r2", 10, 119).is_err());
+        assert_eq!(
+            r.claim_message_with_lease(msg, "r2", 10, 120).unwrap(),
+            ClaimOutcome::Takeover
+        );
+        assert_eq!(r.claim_record(&msg).unwrap().generation, 1);
+        assert!(r.release_claim_for(&msg, "r1").is_err());
+        assert_eq!(r.claimed_by(&msg).as_deref(), Some("r2"));
+
+        let reloaded = RelayerRegistry::new(store);
+        reloaded.load_persisted().unwrap();
+        assert_eq!(reloaded.claimed_by(&msg).as_deref(), Some("r2"));
+        assert_eq!(reloaded.claim_record(&msg).unwrap().generation, 1);
+    }
+
+    #[test]
+    fn coordinated_rollback_restores_profile_and_rejects_stale_token() {
+        let store = Arc::new(InMemoryConnectStore::new());
+        let r = RelayerRegistry::new(store);
+        r.register("r1", "op1", addr(), DEFAULT_MIN_RELAYER_BOND, 100)
+            .unwrap();
+        let msg = [0x41u8; 32];
+        let mutation = r
+            .claim_message_with_lease_record_full(msg, "r1", 10, 110)
+            .unwrap();
+        assert_eq!(r.get("r1").unwrap().assigned, 1);
+        r.restore_claim_mutation(&mutation).unwrap();
+        assert_eq!(r.get("r1").unwrap().assigned, 0);
+        assert!(r.claim_record(&msg).is_none());
+
+        let stale = r
+            .claim_message_with_lease_record_full(msg, "r1", 10, 200)
+            .unwrap();
+        r.heartbeat("r1", 201).unwrap();
+        assert!(r.restore_claim_mutation(&stale).is_err());
+        assert_eq!(r.claimed_by(&msg).as_deref(), Some("r1"));
+        assert!(r.claim_record(&msg).unwrap().lease_expires_at > 210);
+    }
+
+    #[test]
+    fn heartbeat_renews_only_active_claim_leases() {
+        let r = registry();
+        r.register("r1", "op1", addr(), DEFAULT_MIN_RELAYER_BOND, 100)
+            .unwrap();
+        r.register("r2", "op2", addr(), DEFAULT_MIN_RELAYER_BOND, 100)
+            .unwrap();
+        let msg = [9u8; 32];
+        r.claim_message_with_lease(msg, "r1", 10, 110).unwrap();
+        r.heartbeat("r1", 115).unwrap();
+        assert_eq!(r.claim_record(&msg).unwrap().lease_expires_at, 415);
+        assert!(r.claim_message_with_lease(msg, "r2", 10, 120).is_err());
+        assert_eq!(
+            r.claim_message_with_lease(msg, "r2", 10, 415).unwrap(),
+            ClaimOutcome::Takeover
+        );
+        // A late heartbeat from the old owner cannot resurrect its claim.
+        r.heartbeat("r1", 416).unwrap();
         assert_eq!(r.claimed_by(&msg).as_deref(), Some("r2"));
     }
 

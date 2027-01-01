@@ -247,9 +247,8 @@ impl ExecutorNode {
     /// Register this executor's profile and signing key with a
     /// Layer-4 instance, enabling settlement-time proof signature
     /// verification for this executor.
-    pub fn register_with_layer4(&self, layer4: &Layer4Instant) {
-        layer4.register_executor(self.profile.clone());
-        layer4.register_executor_key(&self.profile.address, self.signing_key.public_key_bytes());
+    pub fn register_with_layer4(&self, layer4: &Layer4Instant) -> BleepConnectResult<()> {
+        layer4.register_executor_with_key(self.profile.clone(), self.signing_key.public_key_bytes())
     }
 
     pub async fn deposit_capital(&self, chain: ChainId, amount: u128) {
@@ -291,6 +290,8 @@ impl ExecutorNode {
         &self,
         intent: &InstantIntent,
     ) -> BleepConnectResult<Option<ExecutorBid>> {
+        intent.source_chain.ensure_supported()?;
+        intent.dest_chain.ensure_supported()?;
         let total = self.capital.total().await;
         if !self.risk.should_bid(intent, total) {
             return Ok(None);
@@ -303,7 +304,7 @@ impl ExecutorNode {
         }
 
         let bid_bps = self.strategy.compute_bid_bps(intent);
-        let intent_id = intent.calculate_id();
+        let intent_id = intent.validate_canonical_id()?;
 
         // Build bid signature: sign(intent_id || bid_bps || timestamp)
         let ts = now();
@@ -376,7 +377,9 @@ impl ExecutorNode {
         &self,
         intent: &InstantIntent,
     ) -> BleepConnectResult<ExecutionProof> {
-        let intent_id = intent.calculate_id();
+        intent.source_chain.ensure_supported()?;
+        intent.dest_chain.ensure_supported()?;
+        let intent_id = intent.validate_canonical_id()?;
 
         // Fail closed before touching capital when no real execution
         // backend is configured.
@@ -555,21 +558,23 @@ mod tests {
             chain,
             Some(Arc::new(TestEscrowVerifier)),
         ));
-        layer4.register_executor(ExecutorProfile {
-            address: addr,
-            tier: ExecutorTier::Standard,
-            reputation_score: 1.0,
-            total_executions: 100,
-            successful_executions: 100,
-            failed_executions: 0,
-            total_volume: 50_000_000_000,
-            average_execution_time_ms: 300,
-            uptime_percentage: 99.9,
-            total_staked: 10_000_000_000,
-            available_liquidity: 100_000_000_000,
-            registered_at: now(),
-            last_execution_at: now(),
-        });
+        layer4
+            .register_executor(ExecutorProfile {
+                address: addr,
+                tier: ExecutorTier::Standard,
+                reputation_score: 1.0,
+                total_executions: 100,
+                successful_executions: 100,
+                failed_executions: 0,
+                total_volume: 50_000_000_000,
+                average_execution_time_ms: 300,
+                uptime_percentage: 99.9,
+                total_staked: 10_000_000_000,
+                available_liquidity: 100_000_000_000,
+                registered_at: now(),
+                last_execution_at: now(),
+            })
+            .unwrap();
 
         (exec, layer4)
     }
@@ -618,7 +623,8 @@ mod tests {
     #[tokio::test]
     async fn test_bid_placement() {
         let (exec, layer4) = make_executor().await;
-        let intent = make_intent();
+        let mut intent = make_intent();
+        intent.intent_id = intent.calculate_id();
         layer4.submit_intent(intent.clone()).await.unwrap();
         let bid_placed = exec.evaluate_and_bid(&intent, &layer4).await.unwrap();
         assert!(bid_placed);
@@ -671,7 +677,8 @@ mod tests {
         let exec = exec.with_destination_executor(Arc::new(StubDestinationExecutor {
             deliver: 1_000_000_000,
         }));
-        let intent = make_intent();
+        let mut intent = make_intent();
+        intent.intent_id = intent.calculate_id();
         let proof = exec.execute_remote(&intent).await.unwrap();
         assert_eq!(proof.intent_id, intent.calculate_id());
         assert!(proof.dest_tx_hash.starts_with("0xabab"));

@@ -13,36 +13,17 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use bleep_connect_adapters::verification::{
-    BleepSourceVerifier, ChainHeader, EvmChainConfig, EvmSourceVerifier, FailClosedVerifier,
-    SourceChainVerifier, TxInclusionProof, VerificationError,
+    BleepSourceVerifier, ChainHeader, EvmChainConfig, EvmCheckpoint, EvmSourceVerifier,
+    FailClosedVerifier, SourceChainVerifier, TxInclusionProof, VerificationError,
 };
+use bleep_connect_adapters::{BitcoinChainConfig, BitcoinCheckpoint, BitcoinSourceVerifier};
 use bleep_connect_types::{BleepConnectError, BleepConnectResult, ChainId};
 
 use crate::explorer::{SecurityEventKind, SecurityMonitor};
 
 /// All chain identities the protocol knows about, for default registry
 /// construction.
-pub const KNOWN_CHAINS: &[ChainId] = &[
-    ChainId::BLEEP,
-    ChainId::Ethereum,
-    ChainId::Bitcoin,
-    ChainId::Solana,
-    ChainId::Polygon,
-    ChainId::Arbitrum,
-    ChainId::Optimism,
-    ChainId::Base,
-    ChainId::Avalanche,
-    ChainId::BSC,
-    ChainId::Cosmos,
-    ChainId::Near,
-    ChainId::Polkadot,
-    ChainId::ZkSync,
-    ChainId::StarkNet,
-    ChainId::Filecoin,
-    ChainId::Celestia,
-    ChainId::Sui,
-    ChainId::Aptos,
-];
+pub const KNOWN_CHAINS: &[ChainId] = bleep_connect_types::NAMED_CHAIN_IDS;
 
 pub struct VerificationEngine {
     verifiers: RwLock<HashMap<u32, Arc<dyn SourceChainVerifier>>>,
@@ -81,13 +62,87 @@ impl VerificationEngine {
         engine
     }
 
+    /// Install an EVM verifier bound to an explicit weak-subjectivity
+    /// checkpoint. The chain's finality policy remains per-network config.
+    pub fn with_evm_config(
+        self: &Arc<Self>,
+        config: EvmChainConfig,
+        checkpoint: EvmCheckpoint,
+        finalized_checkpoint: EvmCheckpoint,
+    ) -> Result<(), VerificationError> {
+        if config.finality_blocks == 0 {
+            return Err(VerificationError::InsufficientFinality {
+                required: 1,
+                actual: 0,
+            });
+        }
+        self.register_verifier(Arc::new(EvmSourceVerifier::with_checkpoints(
+            config,
+            checkpoint,
+            finalized_checkpoint,
+        )));
+        Ok(())
+    }
+
+    /// Configure the standard network parameters for `chain` with a trusted
+    /// checkpoint. Sepolia/custom EIP-155 parameters can use
+    /// [`Self::with_evm_config`] instead.
+    pub fn with_evm_checkpoint(
+        self: &Arc<Self>,
+        chain: ChainId,
+        checkpoint: EvmCheckpoint,
+        finalized_checkpoint: EvmCheckpoint,
+    ) -> Result<(), VerificationError> {
+        let config =
+            EvmChainConfig::for_chain(chain).ok_or(VerificationError::UnsupportedChain(chain))?;
+        self.with_evm_config(config, checkpoint, finalized_checkpoint)
+    }
+
     /// Pin the BLEEP committee snapshot for an epoch and register the
     /// BLEEP verifier. Call again (via governance) on epoch transitions.
     pub fn with_bleep_committee(
         self: &Arc<Self>,
         committee: bleep_connect_adapters::verification::BleepCommitteeSnapshot,
-    ) {
+    ) -> Result<(), VerificationError> {
+        committee.validate()?;
         self.register_verifier(Arc::new(BleepSourceVerifier::new(committee)));
+        Ok(())
+    }
+
+    /// Install Bitcoin SPV only with an explicit trusted checkpoint and
+    /// confirmation policy. The default registry deliberately contains a
+    /// fail-closed placeholder until one of these methods is called.
+    pub fn with_bitcoin_config(
+        self: &Arc<Self>,
+        config: BitcoinChainConfig,
+    ) -> Result<(), VerificationError> {
+        config.validate()?;
+        self.register_verifier(Arc::new(BitcoinSourceVerifier::new(config)));
+        Ok(())
+    }
+
+    /// Mainnet convenience wrapper for [`Self::with_bitcoin_config`]. Both
+    /// the sync checkpoint and the independent trusted head are required.
+    pub fn with_bitcoin_checkpoint(
+        self: &Arc<Self>,
+        checkpoint: BitcoinCheckpoint,
+        trusted_head: BitcoinCheckpoint,
+    ) -> Result<(), VerificationError> {
+        self.with_bitcoin_config(
+            BitcoinChainConfig::mainnet(checkpoint).with_trusted_head(trusted_head),
+        )
+    }
+
+    /// Admission policy for a live orchestrator. Static support alone is not
+    /// enough: Bitcoin needs a checkpoint and BLEEP needs an epoch committee.
+    /// Unsupported implementations return `UnsupportedChain`; a supported but
+    /// unconfigured verifier fails with `ProofVerificationFailed`.
+    pub fn ensure_admitted(&self, chain: ChainId, now: u64) -> BleepConnectResult<()> {
+        chain.ensure_supported()?;
+        match self.verifier(chain) {
+            Some(verifier) if verifier.is_configured() && !verifier.is_fail_closed() => Ok(()),
+            _ => Err(self.no_verifier(chain, now, "admission")),
+        }
     }
 
     pub fn register_verifier(&self, verifier: Arc<dyn SourceChainVerifier>) {
@@ -117,20 +172,28 @@ impl VerificationEngine {
             .unwrap_or_default()
     }
 
-    /// Chains with a *working* verifier (fail-closed entries excluded).
+    /// Chains with a real, configured verifier (fail-closed entries excluded).
+    /// This does not probe finality with synthetic block numbers: Bitcoin's
+    /// confirmation-depth rule legitimately rejects `(0, 0)` even when its
+    /// SPV verifier is fully configured.
     pub fn verifiable_chains(&self) -> Vec<ChainId> {
         self.supported_chains()
             .into_iter()
             .filter(|c| {
                 self.verifier(*c)
-                    .map(|v| {
-                        !matches!(
-                            v.verify_finality(0, 0),
-                            Err(VerificationError::UnsupportedChain(_))
-                        )
-                    })
+                    .map(|v| v.is_configured() && !v.is_fail_closed())
                     .unwrap_or(false)
             })
+            .collect()
+    }
+
+    /// Named chains for which this build has no real verifier implementation.
+    /// These are rejected at admission with `UnsupportedChain`.
+    pub fn unsupported_chains(&self) -> Vec<ChainId> {
+        KNOWN_CHAINS
+            .iter()
+            .filter(|chain| !chain.is_supported())
+            .copied()
             .collect()
     }
 
@@ -148,9 +211,13 @@ impl VerificationEngine {
             format!("{context} on {chain:?}: no verifier registered"),
             None,
         );
-        BleepConnectError::ProofVerificationFailed(format!(
-            "no verifier registered for chain {chain:?}"
-        ))
+        if chain.is_supported() {
+            BleepConnectError::ProofVerificationFailed(format!(
+                "no configured verifier for supported chain {chain:?}"
+            ))
+        } else {
+            BleepConnectError::UnsupportedChain(chain)
+        }
     }
 
     fn map_err(
@@ -166,7 +233,11 @@ impl VerificationEngine {
         };
         self.monitor
             .record(kind, now, format!("{context} on {chain:?}: {err}"), None);
-        BleepConnectError::ProofVerificationFailed(format!("{context}: {err}"))
+        if let VerificationError::UnsupportedChain(unsupported) = &err {
+            BleepConnectError::UnsupportedChain(*unsupported)
+        } else {
+            BleepConnectError::ProofVerificationFailed(format!("{context}: {err}"))
+        }
     }
 
     pub fn verify_tx_inclusion(
@@ -243,7 +314,7 @@ mod tests {
     #[test]
     fn defaults_cover_evm_and_fail_closed_elsewhere() {
         let monitor = Arc::new(SecurityMonitor::new());
-        let engine = VerificationEngine::with_defaults(monitor.clone());
+        let engine = Arc::new(VerificationEngine::with_defaults(monitor.clone()));
         let supported = engine.supported_chains();
         // BLEEP absent until committee pinned; Custom chains absent.
         assert!(!supported.contains(&ChainId::BLEEP));
@@ -252,8 +323,23 @@ mod tests {
         assert!(supported.contains(&ChainId::Solana)); // fail-closed registered
 
         let verifiable = engine.verifiable_chains();
-        assert!(verifiable.contains(&ChainId::Ethereum));
+        // An implementation is not trust configuration: EVM needs a checkpoint.
+        assert!(!verifiable.contains(&ChainId::Ethereum));
         assert!(!verifiable.contains(&ChainId::Solana));
+        engine
+            .with_evm_checkpoint(
+                ChainId::Ethereum,
+                EvmCheckpoint {
+                    number: 0,
+                    block_hash: [7; 32],
+                },
+                EvmCheckpoint {
+                    number: 12,
+                    block_hash: [8; 32],
+                },
+            )
+            .unwrap();
+        assert!(engine.verifiable_chains().contains(&ChainId::Ethereum));
 
         // Fail-closed chain rejects finality checks loudly.
         let now = 1_700_000_000;
@@ -267,12 +353,25 @@ mod tests {
     }
 
     #[test]
-    fn header_chain_and_finality_dispatch() {
+    fn header_chain_dispatch_and_height_only_finality_fails_closed() {
         let monitor = Arc::new(SecurityMonitor::new());
-        let engine = VerificationEngine::with_defaults(monitor);
+        let engine = Arc::new(VerificationEngine::with_defaults(monitor));
         let now = 1_700_000_000;
         let h0 = header(100, [0u8; 32]);
         let h1 = header(101, h0.hash());
+        engine
+            .with_evm_checkpoint(
+                ChainId::Ethereum,
+                EvmCheckpoint {
+                    number: h0.number,
+                    block_hash: h0.hash(),
+                },
+                EvmCheckpoint {
+                    number: h1.number,
+                    block_hash: h1.hash(),
+                },
+            )
+            .unwrap();
         let headers = vec![
             ChainHeader::Evm(Box::new(h0)),
             ChainHeader::Evm(Box::new(h1)),
@@ -280,10 +379,11 @@ mod tests {
         assert!(engine
             .verify_header_chain(ChainId::Ethereum, &headers, now)
             .is_ok());
-        // Sepolia-style config via mainnet Ethereum verifier: 12 confs.
+        // A pair of heights is not finality evidence, even with a configured
+        // verifier. Anchored inclusion is the only live finality path.
         assert!(engine
             .verify_finality(ChainId::Ethereum, 100, 111, now)
-            .is_ok());
+            .is_err());
         assert!(engine
             .verify_finality(ChainId::Ethereum, 100, 105, now)
             .is_err());
@@ -292,10 +392,32 @@ mod tests {
     #[test]
     fn inclusion_failure_records_invalid_proof_event() {
         let monitor = Arc::new(SecurityMonitor::new());
-        let engine = VerificationEngine::with_defaults(monitor.clone());
+        let engine = Arc::new(VerificationEngine::with_defaults(monitor.clone()));
         let now = 1_700_000_000;
-        let proof = TxInclusionProof::Evm {
-            header: header(100, [0u8; 32]),
+        let inclusion = header(100, [0u8; 32]);
+        let mut headers = vec![inclusion.clone()];
+        for index in 1..12 {
+            let previous = headers.last().unwrap().hash();
+            headers.push(header(100 + index, previous));
+        }
+        let finalized = headers.last().unwrap().clone();
+        engine
+            .with_evm_checkpoint(
+                ChainId::Ethereum,
+                EvmCheckpoint {
+                    number: inclusion.number,
+                    block_hash: inclusion.hash(),
+                },
+                EvmCheckpoint {
+                    number: finalized.number,
+                    block_hash: finalized.hash(),
+                },
+            )
+            .unwrap();
+        let proof = TxInclusionProof::EvmAnchored {
+            header: inclusion,
+            headers,
+            header_index: 0,
             tx_index: 0,
             tx_rlp: vec![0xaa],
             proof_nodes: vec![vec![0xbb]],
@@ -306,6 +428,34 @@ mod tests {
         let events = monitor.events();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, SecurityEventKind::InvalidProofAttempt);
+    }
+
+    #[test]
+    fn bitcoin_spv_is_activated_only_with_a_checkpoint() {
+        let monitor = Arc::new(SecurityMonitor::new());
+        let engine = Arc::new(VerificationEngine::with_defaults(monitor));
+        assert!(engine
+            .verifier(ChainId::Bitcoin)
+            .expect("default Bitcoin placeholder")
+            .is_fail_closed());
+
+        engine
+            .with_bitcoin_checkpoint(
+                BitcoinCheckpoint {
+                    height: 1,
+                    block_hash: [7; 32],
+                },
+                BitcoinCheckpoint {
+                    height: 7,
+                    block_hash: [8; 32],
+                },
+            )
+            .unwrap();
+        let verifier = engine.verifier(ChainId::Bitcoin).unwrap();
+        assert!(!verifier.is_fail_closed());
+        assert!(verifier.verify_finality(100, 104).is_err());
+        assert!(verifier.verify_finality(100, 105).is_err());
+        assert!(engine.verifiable_chains().contains(&ChainId::Bitcoin));
     }
 
     #[test]

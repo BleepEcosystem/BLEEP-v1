@@ -1236,3 +1236,45 @@ fn block_lookup_resolves_height_and_hash_and_rejects_unknown_ids() {
     assert!(crate::lookup_block(&chain, "9999").is_none());
     assert!(crate::lookup_block(&chain, "not-a-height-or-hash").is_none());
 }
+
+#[test]
+fn pending_intent_rpc_includes_the_complete_canonical_object() {
+    use bleep_interop::types::{AssetId, ChainId, InstantIntent, UniversalAddress};
+
+    let mut intent = InstantIntent {
+        intent_id: [0; 32],
+        created_at: 100,
+        expires_at: 400,
+        source_chain: ChainId::BLEEP,
+        dest_chain: ChainId::Ethereum,
+        source_asset: AssetId::native(ChainId::BLEEP),
+        dest_asset: AssetId::native(ChainId::Ethereum),
+        source_amount: u128::MAX,
+        min_dest_amount: u128::MAX - 1,
+        sender: UniversalAddress::new(ChainId::BLEEP, "sender".into()),
+        recipient: UniversalAddress::new(
+            ChainId::Ethereum,
+            "0xdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into(),
+        ),
+        max_solver_reward_bps: 50,
+        slippage_tolerance_bps: 100,
+        nonce: 7,
+        signature: vec![1, 2, 3],
+        escrow_tx_hash: "0xescrow".into(),
+        escrow_proof: vec![4, 5, 6],
+    };
+    intent.intent_id = intent.calculate_id();
+
+    let value = super::pending_intent_json(&intent);
+    assert_eq!(value["intent_id"], hex::encode(intent.calculate_id()));
+    assert_eq!(value["source_amount"], u128::MAX.to_string());
+    let decoded: InstantIntent = serde_json::from_value(value["intent"].clone()).unwrap();
+    assert_eq!(decoded.intent_id, intent.intent_id);
+    assert_eq!(decoded.calculate_id(), intent.calculate_id());
+    assert_eq!(decoded.source_amount, u128::MAX);
+    assert_eq!(decoded.min_dest_amount, u128::MAX - 1);
+    assert_eq!(decoded.source_asset, intent.source_asset);
+    assert_eq!(decoded.slippage_tolerance_bps, 100);
+    assert_eq!(decoded.signature, intent.signature);
+    assert_eq!(decoded.escrow_proof, intent.escrow_proof);
+}
